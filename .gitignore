@@ -1,0 +1,11 @@
+# data and outputs (large, and can be regenerated)
+data/
+models/
+logs/
+*.parquet
+*.csv
+
+# Python clutter
+__pycache__/
+*.pyc
+.venv/
