@@ -1,11 +1,14 @@
-# data and outputs (large, and can be regenerated)
+# data and outputs (each user's copy builds its own)
 data/
 models/
 logs/
 *.parquet
 *.csv
-
-# Python clutter
+settings.json
+# build outputs
+build/
+dist/
+# Python
 __pycache__/
 *.pyc
 .venv/
