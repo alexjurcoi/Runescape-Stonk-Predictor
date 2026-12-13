@@ -4,8 +4,10 @@ app.py - RS3 Grand Exchange dashboard (Dash).
 Run:   python app.py      then open http://127.0.0.1:8050 in a browser.
 Tabs:
   Movers  reads the Parquet files written by collect.py (through data.py)
-  Picks   today's picks from picks.py, the backtest's approved ranges, past picks' score
-  Flips   the newest flips.py table; "Refresh flips" runs flips.py (the only API call)
+  Picks   today's picks from picks.py, the backtest's approved ranges, past picks' score;
+          "Refresh picks" re-runs picks.py --redo; min/max price filter the table
+  Flips   the newest flips.py table; "Refresh flips" runs flips.py (the only API call);
+          min/max price filter the table
 The price-history chart sits under the tabs: click an item in any table to see it.
 """
 
@@ -126,11 +128,12 @@ def approved_table():
     return dark_table("approved-table", columns=[
         {"name": "Range", "id": "bucket"},
         {"name": "Way", "id": "strategy"},
+        {"name": "Passed test", "id": "passed"},
         {"name": "Profit %", "id": "profit_pct", "type": "numeric", "format": PCT},
         {"name": "Win %", "id": "win_pct", "type": "numeric", "format": Format(precision=0, scheme=Scheme.fixed)},
         {"name": "Picks", "id": "picks", "type": "numeric", "format": GP},
         {"name": "Skill", "id": "rank_corr", "type": "numeric", "format": Format(precision=2, scheme=Scheme.fixed)},
-    ], pct_columns=["profit_pct"], left_columns=["bucket", "strategy"], sortable=False)
+    ], pct_columns=["profit_pct"], left_columns=["bucket", "strategy", "passed"], sortable=False)
 
 
 def score_table():
@@ -176,6 +179,26 @@ def read_notes_csv(path):
 def newest(folder, pattern):
     files = [f for f in folder.glob(pattern) if "SIMULATED" not in f.name]
     return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
+def in_price_range(df, column, low, high):
+    """Rows whose `column` is within [low, high]; an empty box means no limit."""
+    keep = pd.Series(True, index=df.index)
+    if low not in (None, ""):
+        keep &= df[column] >= low
+    if high not in (None, ""):
+        keep &= df[column] <= high
+    return df[keep]
+
+
+def run_script(args, timeout):
+    """Run one of the project's scripts with this Python; '' if fine, else its last error line."""
+    run = subprocess.run([sys.executable, *args], cwd=ROOT, capture_output=True, text=True,
+                         timeout=timeout)
+    if run.returncode == 0:
+        return ""
+    lines = (run.stderr or run.stdout).strip().splitlines()
+    return f"{args[0]} failed: {lines[-1] if lines else 'no output'}"
 
 
 def last_daily_run():
@@ -230,10 +253,20 @@ app.layout = html.Div(className="page", children=[
         ]),
 
         dcc.Tab(label="Picks", value="picks", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(className="controls", children=[
+                html.Button("Refresh picks", id="picks-refresh", n_clicks=0,
+                            title="Re-run picks.py --redo: retrains the models on the latest "
+                                  "data from update.py and replaces today's picks (a few minutes)"),
+                control("Min price (gp)", dcc.Input(id="picks-min", type="number", min=0,
+                                                    placeholder="any", debounce=True)),
+                control("Max price (gp)", dcc.Input(id="picks-max", type="number", min=0,
+                                                    placeholder="any", debounce=True)),
+            ]),
             html.Div(id="picks-status", className="status"),
-            html.Div(className="card", children=[html.H2(id="picks-title"), picks_table()]),
+            dcc.Loading(html.Div(className="card", children=[html.H2(id="picks-title"),
+                                                             picks_table()])),
             html.Div(className="tables", children=[
-                html.Div([html.H2("Approved by the backtest (10-day)"), approved_table()], className="card"),
+                html.Div([html.H2("Where picks come from: backtest results (10-day)"), approved_table()], className="card"),
                 html.Div([html.H2("How past picks did (real, after all costs)"), score_table()],
                          className="card"),
             ]),
@@ -241,9 +274,14 @@ app.layout = html.Div(className="page", children=[
 
         dcc.Tab(label="Flips", value="flips", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
             html.Div(className="controls", children=[
-                html.Button("Refresh flips", id="flips-refresh", n_clicks=0),
-                html.Div(id="flips-status", className="status"),
+                html.Button("Refresh flips", id="flips-refresh", n_clicks=0,
+                            title="Re-run flips.py on the last 24 hours of trades"),
+                control("Min price (gp)", dcc.Input(id="flips-min", type="number", min=0,
+                                                    placeholder="any", debounce=True)),
+                control("Max price (gp)", dcc.Input(id="flips-max", type="number", min=0,
+                                                    placeholder="any", debounce=True)),
             ]),
+            html.Div(id="flips-status", className="status"),
             dcc.Loading(html.Div(className="card", children=[html.H2(id="flips-title"), flips_table()])),
         ]),
     ]),
@@ -330,22 +368,33 @@ def update_movers(horizon, min_price, min_volume, top_n, _):
     Output("approved-table", "data"),
     Output("score-table", "data"),
     Output("picks-status", "children"),
+    Input("picks-refresh", "n_clicks"),
+    Input("picks-min", "value"),
+    Input("picks-max", "value"),
     Input("refresh", "n_intervals"),
 )
-def update_picks(_):
+def update_picks(_clicks, low, high, _):
     status = last_daily_run()
+    if ctx.triggered_id == "picks-refresh":
+        # retrains both models and replaces today's picks: a few minutes
+        error = run_script(["picks.py", "--redo"], timeout=3600)
+        status = error or "picks refreshed just now (using the data from the last update.py)"
     path = newest(PICKS_DIR, "picks_*.csv")
     if path is None:
-        picks, title = [], "No picks yet: run picks.py (or wait for the daily task)"
+        picks, title = [], "No picks yet: press Refresh picks (or wait for the daily task)"
     else:
-        df = read_notes_csv(path)
-        if df.empty:
+        all_picks = read_notes_csv(path)
+        df = in_price_range(all_picks, "guide_price", low, high)
+        if all_picks.empty:
             picks, title = [], f"Picks for {path.stem[6:]}: none passed the filters today"
+        elif df.empty:
+            picks, title = [], f"Picks for {path.stem[6:]}: none in this price range"
         else:
             picks = records(df)
             r = df.iloc[0]
+            shown = f"{len(df)} of {len(all_picks)}" if len(df) < len(all_picks) else f"{len(df)}"
             title = (f"Picks for {r['date']}: buy on {r['buy_on']}, sell on {r['sell_on']} "
-                     f"· {len(df)} picks · invest {df['gp_to_invest'].sum():,.0f} gp, "
+                     f"· {shown} picks · invest {df['gp_to_invest'].sum():,.0f} gp, "
                      f"expected profit {df['expected_gp_profit'].sum():,.0f} gp")
     approved = (records(pd.read_csv(APPROVED_FILE).rename(columns=lambda c: c.replace("_%", "_pct")))
                 if APPROVED_FILE.exists() else [])
@@ -361,24 +410,25 @@ def update_picks(_):
     Output("flips-title", "children"),
     Output("flips-status", "children"),
     Input("flips-refresh", "n_clicks"),
+    Input("flips-min", "value"),
+    Input("flips-max", "value"),
     Input("refresh", "n_intervals"),
 )
-def update_flips(n_clicks, _):
+def update_flips(_clicks, low, high, _):
     note = ""
     if ctx.triggered_id == "flips-refresh":
         # runs flips.py: about 25 s the first time, a few seconds after (it caches hours)
-        run = subprocess.run([sys.executable, str(ROOT / "flips.py")], cwd=ROOT,
-                             capture_output=True, text=True, timeout=600)
-        note = ("updated" if run.returncode == 0
-                else "flips.py failed: " + (run.stderr or run.stdout).strip().splitlines()[-1])
+        note = run_script(["flips.py"], timeout=600) or "flips refreshed just now"
     path = newest(FLIPS_DIR, "flips_*.csv")
     if path is None:
         return [], "No flips yet: press Refresh flips", note
-    df = read_notes_csv(path)
+    all_flips = read_notes_csv(path)
+    df = in_price_range(all_flips, "instasell", low, high)     # price = what you'd buy at
     # the file name holds the UTC time flips.py ran: flips_2026-12-13_1600.csv
     when = (pd.to_datetime(path.stem[6:], format="%Y-%m-%d_%H%M")
             .tz_localize("UTC").tz_convert(data.TIMEZONE))
-    title = (f"{len(df)} flips with a profit after tax, from the 24 hours before "
+    shown = f"{len(df)} of {len(all_flips)}" if len(df) < len(all_flips) else f"{len(df)}"
+    title = (f"{shown} flips with a profit after tax, from the 24 hours before "
              f"{when:%b %d, %I:%M %p} · best case: assumes both offers fill")
     return records(df), title, note
 

@@ -29,6 +29,9 @@ APPROVED_FILE = DATA / "approved_ranges.csv"
 MIN_PRICE = 100        # skip items under 100 gp: a 1 gp tick is 1%+ there, so returns are noise
 PASS_PROFIT, PASS_WIN = 0.0, 60.0      # a range passes: profit % > 0 and win % >= 60
 PASS_PICKS = 100                       # ... and the result rests on at least 100 picks
+# your override: picks.py also picks in every range up to this price, even where the
+# backtest didn't pass it (items above the price are skipped). None = test results only.
+OPEN_UP_TO = 20_000_000
 # a round trip only counts if enough of the item traded on its buy day and its sell day,
 # on the side you trade against (amount of items, that day alone). Without this, one
 # odd trade on a thin day can fake a huge gain (or loss).

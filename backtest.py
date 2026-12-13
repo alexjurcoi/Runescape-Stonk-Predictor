@@ -41,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, BIG_GAIN, MIN_FILL_TRADES,
-                  MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
+                  MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, OPEN_UP_TO, PRICE_BINS, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
                   SELL_TAX, STRATEGIES, TRADE_FEATURES, add_trade_columns, as_date,
                   clean_trades, fit, item_info, item_spreads, load_dataset, rank_corr_by_day,
                   target, to_day, top_mask, tradable)
@@ -246,7 +246,10 @@ def big_gains(picks):
     """The 10-day picks that returned over BIG_GAIN: real moves or odd trades?"""
     short = picks[picks["horizon"].str.startswith(f"{SHORT_H}d ")]
     big = short[short["ret"] > BIG_GAIN]
-    print(f"\n=== 10-day picks that returned over +{BIG_GAIN:.0%}: {len(big)} of {len(short):,} ===")
+    print(f"\n=== BIG GAINS: 10-day picks that returned over +{BIG_GAIN:.0%}: "
+          f"{len(big)} of {len(short):,} ===")
+    print("Purpose: real moves or odd trades? Compare how much traded on their buy and sell")
+    print("days with the other picks, and see how much they lift the average.")
     if big.empty:
         return
     names = item_info()["name"]
@@ -281,7 +284,11 @@ def main():
     picks = pd.concat(PICKS_LOG, ignore_index=True)
     picks.to_parquet(PICKS_FILE, index=False)
 
-    print("\nprofit % = average return per pick after all costs   win % = share of weeks "
+    print("\n=== RESULTS: how the model's picks would have done over the last 90 days ===")
+    print("Purpose: is the model good enough to trust, and in which price ranges?")
+    print("  instant = buy and sell at once (you pay the spread); patient = buy and sell")
+    print("            offers (you earn the spread, if they fill)")
+    print("profit % = average return per pick after all costs   win % = share of weeks "
           "(months for 90d/180d) in profit")
     print("skill    = how well the model ranks items (0 = random, 1 = perfect; 0.05+ is useful)")
     for h in dict.fromkeys(res["horizon"]):
@@ -298,22 +305,41 @@ def main():
     # which ranges (and which way of trading) picks.py may use: the 10-day results
     short_res = res[res["horizon"].str.startswith(f"{SHORT_H}d ")].copy()
     short_res["strategy"] = short_res["horizon"].str.split().str[1]
-    ok = short_res[(short_res["profit_%"] > PASS_PROFIT) & (short_res["win_%"] >= PASS_WIN)
-                   & (short_res["picks"] >= PASS_PICKS)]
-    ok[["strategy", "bucket", "profit_%", "win_%", "picks", "rank_corr"]].to_csv(
+    short_res["passed"] = ((short_res["profit_%"] > PASS_PROFIT) & (short_res["win_%"] >= PASS_WIN)
+                           & (short_res["picks"] >= PASS_PICKS))
+    # your override: ranges starting below OPEN_UP_TO are opened even if they didn't pass
+    low = dict(zip(PRICE_LABELS, PRICE_BINS))
+    opened = (short_res["bucket"].map(low) < OPEN_UP_TO) if OPEN_UP_TO else False
+    ok = short_res[short_res["passed"] | opened].copy()
+    ok["passed"] = ok["passed"].map({True: "yes", False: "no (opened)"})
+    ok[["strategy", "bucket", "passed", "profit_%", "win_%", "picks", "rank_corr"]].to_csv(
         APPROVED_FILE, index=False)
-    print(f"\napproved for picks.py (profit % > {PASS_PROFIT:g}, win % >= {PASS_WIN:g}, "
-          f"{PASS_PICKS}+ picks):")
+    print("\n=== APPROVED RANGES ===")
+    print("Purpose: picks.py only picks in these ranges, with the way of trading that did best;")
+    print(f"a range passes with profit % > {PASS_PROFIT:g}, win % >= {PASS_WIN:g} and "
+          f"{PASS_PICKS}+ picks (saved to {APPROVED_FILE.name})")
     for strategy in STRATEGIES:
-        b = ok.loc[ok["strategy"] == strategy, "bucket"]
+        b = ok.loc[(ok["strategy"] == strategy) & (ok["passed"] == "yes"), "bucket"]
         print(f"  {strategy:<8} {', '.join(b) or 'none'}")
+    if OPEN_UP_TO:
+        print(f"  also opened by you (OPEN_UP_TO in core.py): every range up to "
+              f"{OPEN_UP_TO / 1e6:g}m, using the better way of trading there")
 
     if "--diagnose" in sys.argv:
-        print(f"\n=== diagnose: real {MIN_GP_PROFIT / 1e6:g}m+ winners (10-day hold, "
-              f"sized like picks.py), and what happened to them ===")
+        print(f"\n=== DIAGNOSE: the real {MIN_GP_PROFIT / 1e6:g}m+ winners and what happened "
+              f"to them ===")
+        print(f"Purpose: with hindsight, find every item that really made {MIN_GP_PROFIT / 1e6:g}m+ "
+              f"over a 10-day hold (sized like picks.py),")
+        print("and check whether the model saw it coming or a picks.py rule threw it away.")
+        print("  where they were lost  the first picks.py step that removed each winner")
+        print("  model's ranking       where it ranked the winners that day "
+              "(0% = top, 50% = random)")
+        print("  current rules /       the gold the picks would have made: today's rules, or")
+        print(f"  top {DIAG_TOP_N} by expected gold  simply the {DIAG_TOP_N} items a day with "
+              f"the most expected gold")
         for strategy in STRATEGIES:
             diagnose(strategy, ALL_TESTED[strategy],
-                     ok.loc[ok["strategy"] == strategy, "bucket"].tolist())
+                     ok.loc[ok["strategy"] == strategy, "bucket"].tolist())   # incl. opened
         print(f"\n(every winner, with the step that removed it: {DIAG_FILE.name})")
         big_gains(picks)
 

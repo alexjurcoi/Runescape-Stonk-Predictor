@@ -28,17 +28,12 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from core import (APPROVED_FILE, DATA, DATASET_ALL, PRICE_LABELS, ROOT, STRATEGIES,
+from core import (APPROVED_FILE, DATA, OPEN_UP_TO, MAX_SHARE_OF_VOLUME, MIN_GP_PROFIT, DATASET_ALL, PRICE_LABELS, ROOT, STRATEGIES,
                   TRADE_FEATURES, add_trade_columns, as_date, clean_trades, fit, item_info,
                   load_dataset, target, to_day, top_mask, tradable)
 
 H = 10
 RETRAIN_EVERY = 1          # days; the daily run keeps the models fresh
-# how much to buy: one buy limit (per 4 hours), but never more than this share of a
-# day's traded amount, since buying more than that would push the price up on you
-MAX_SHARE_OF_VOLUME = 0.10
-# a pick must be expected to make at least this much gold, so small-gain picks drop out
-MIN_GP_PROFIT = 2_000_000
 
 # written at the top of every picks file, as lines starting with "#"
 COLUMN_NOTES = """\
@@ -89,20 +84,24 @@ def approved_ranges():
     if not APPROVED_FILE.exists():
         print("no approved_ranges.csv yet: run backtest.py first. Picking in all ranges, "
               "instant, for now.")
-        return {b: "instant" for b in PRICE_LABELS}
+        return {b: "instant" for b in PRICE_LABELS}, set()
     ok = pd.read_csv(APPROVED_FILE)
     if "strategy" not in ok:                    # file from an older backtest.py
         ok["strategy"] = "instant"
-    best = ok.sort_values("profit_%", ascending=False).drop_duplicates("bucket")
+    if "passed" not in ok:
+        ok["passed"] = "yes"
+    # per range: a way of trading that passed beats one that was only opened; then best profit
+    ok["_pass"] = ok["passed"] == "yes"
+    best = ok.sort_values(["_pass", "profit_%"], ascending=False).drop_duplicates("bucket")
     best = best.set_index("bucket").reindex([b for b in PRICE_LABELS if b in set(best["bucket"])])
-    print("picking only in ranges the backtest approved "
-          "(way of trading, its 10-day profit %, win %, model skill):")
+    print("picking in these ranges (way of trading, passed the backtest?, its 10-day "
+          "profit %, win %, model skill):")
     for b, r in best.iterrows():
-        print(f"  {b:<10} {r['strategy']:<8} {r['profit_%']:+.1f}%   {r['win_%']:.0f}%   "
-              f"{r['rank_corr']:.2f}")
+        print(f"  {b:<10} {r['strategy']:<8} {r['passed']:<12} {r['profit_%']:+.1f}%   "
+              f"{r['win_%']:.0f}%   {r['rank_corr']:.2f}")
     if best.empty:
         print("  none")
-    return best["strategy"].to_dict()
+    return best["strategy"].to_dict(), set(best.index[~best["_pass"]])
 
 
 def read_picks(path):
@@ -120,7 +119,9 @@ def make_picks(df, day, simulated, redo=False):
         return
     today = df[(df["day"] == day)].dropna(subset=["spread"])
     today = today[tradable(today)]
-    use = approved_ranges()
+    use, opened = approved_ranges()
+    if OPEN_UP_TO:      # in ranges you opened (not passed), skip items above your price cap
+        today = today[~(today["bucket"].isin(opened) & (today["price"] > OPEN_UP_TO))]
     parts = []
     for strategy in STRATEGIES:
         ranges = [b for b, s in use.items() if s == strategy]
