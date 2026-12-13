@@ -1,0 +1,231 @@
+"""
+core.py - the shared pieces used by backtest.py and picks.py. Not run directly.
+
+  - settings: price ranges, costs, the volume filter, top-pick size
+  - loading the dataset and the hourly trade prices
+  - cleaning trade prices into daily buy/sell prices
+  - trade inputs and the round-trip return the model learns
+  - the one model (gradient-boosted trees) and how picks are chosen
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+from fetch_trade_history import HOURS, RAW_DIR, price_volume_pairs
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+DATASET_ALL = DATA / "dataset_all.parquet"      # every item, 2026 (build_dataset.py --all-items)
+DATASET_LONG = DATA / "dataset_long.parquet"    # every item, 2019 on (update.py --long)
+ITEMS_CSV = DATA / "items.csv"                  # names and buy limits, from collect.py
+DAY = 86400
+
+# ------------------------------------------------------------------ settings
+SELL_TAX = 0.02            # RS3 GE tax: 2% of the sale price, paid by the seller
+
+PRICE_BINS = [0, 10_000, 100_000, 500_000, 1_000_000, 2_000_000, 5_000_000,
+              15_000_000, 50_000_000, 500_000_000, np.inf]
+PRICE_LABELS = ["<10k", "10k-100k", "100k-500k", "500k-1M", "1M-2M", "2M-5M",
+                "5M-15M", "15M-50M", "50M-500M", "500M+"]
+
+TOP_FRAC, MIN_TOP = 0.10, 3          # picks: best 10% of each price range each day, at least 3
+
+# volume filter: only items you could really buy and sell
+MIN_TRADES_PER_DAY = 20              # average over the last VOLUME_DAYS days...
+MIN_SIDE_TRADES = 10                 # ...with at least this many on each side
+VOLUME_DAYS = 14
+
+# trade-price cleaning
+MIN_RATIO, MAX_RATIO = 1 / 3, 3.0    # an hourly price must be within 1/3x..3x of the guide price
+MIN_DAY_VOLUME = 2                   # trades needed for a day's price to count
+MAX_FILL = 3                         # carry a price forward at most 3 days for inputs
+
+# the model's inputs
+GUIDE_FEATURES = ["log_price", "mom_1d", "mom_5d", "mom_10d", "mom_30d",
+                  "ma_dist_10d", "ma_dist_30d", "volatility_20d", "flat_20d",
+                  "age_days", "log_volume_20d", "volume_trend"]
+# with trade data: + gap to the guide price, trade momentum, today's buy-sell spread
+TRADE_FEATURES = GUIDE_FEATURES + ["gap", "trade_mom_5d", "spread"]
+
+
+# ------------------------------------------------------------------- model
+def fit(train, target, features, min_samples_leaf):
+    """The one model: gradient-boosted trees, learning `target` from `features`."""
+    if len(train) > 2_000_000:
+        train = train.sample(2_000_000, random_state=0)   # keeps training fast
+    model = HistGradientBoostingRegressor(
+        max_iter=200, learning_rate=0.1, max_leaf_nodes=31,
+        min_samples_leaf=min_samples_leaf, l2_regularization=1.0,
+        early_stopping=False,    # its built-in check splits randomly, which would leak the future
+        random_state=0)
+    model.fit(train[features], train[target])
+    return model
+
+
+def rank_corr_by_day(frame, a="pred", b="ret"):
+    """
+    Average over days of the Spearman (rank) correlation between columns a and b.
+    Ranks within each day, then correlates the ranks, for all days at once.
+    Days where either column is all the same are left out.
+    """
+    d = frame[["day", a, b]].dropna()
+    ra = d.groupby("day")[a].rank()
+    rb = d.groupby("day")[b].rank()
+    da = ra - ra.groupby(d["day"]).transform("mean")
+    db = rb - rb.groupby(d["day"]).transform("mean")
+    num = (da * db).groupby(d["day"]).sum()
+    den = np.sqrt((da ** 2).groupby(d["day"]).sum() * (db ** 2).groupby(d["day"]).sum())
+    return (num / den.where(den > 0)).mean()
+
+
+def top_mask(frame, score="pred"):
+    """True for each day's best TOP_FRAC of every price range (at least MIN_TOP items)."""
+    by = frame.groupby(["day", "bucket"], observed=True)[score]
+    k = np.maximum(MIN_TOP, np.ceil(TOP_FRAC * by.transform("size")))
+    return by.rank(ascending=False, method="first") <= k
+
+
+def is_liquid(frame):
+    return ((frame["trades_per_day"] >= MIN_TRADES_PER_DAY)
+            & (frame["buys_per_day"] >= MIN_SIDE_TRADES)
+            & (frame["sells_per_day"] >= MIN_SIDE_TRADES))
+
+
+# -------------------------------------------------------------------- data
+def load_dataset(path, columns=None):
+    """A dataset file as rows of (day, id, ...), with guide price and price range."""
+    df = pd.read_parquet(path, columns=columns).reset_index()
+    df["price"] = np.exp(df["log_price"].astype("float64"))
+    df["bucket"] = pd.cut(df["price"], bins=PRICE_BINS, labels=PRICE_LABELS, right=False)
+    return df
+
+
+def clean_trades(df):
+    """
+    Hourly trade prices -> one row per item per day: instant-buy price, instant-sell
+    price, average price, and trades on each side. Junk hours (far from the guide
+    price) and days with almost no trades are dropped.
+    """
+    files = sorted(RAW_DIR.glob("*.parquet"))
+    raw = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    raw["day"] = raw["snapshot_time"] // DAY
+    raw["id"] = raw["id"].astype(df["id"].dtype)
+    raw = raw.merge(df[["day", "id", "price"]], on=["day", "id"], how="inner")
+
+    parts = []
+    for p, v in price_volume_pairs(raw.columns.drop("price")):
+        parts.append(pd.DataFrame({
+            "day": raw["day"], "id": raw["id"],
+            "side": "buy" if "high" in p.lower() else "sell",   # high = instant-buy, low = instant-sell
+            "obs": pd.to_numeric(raw[p], errors="coerce"),
+            "vol": pd.to_numeric(raw[v], errors="coerce") if v else np.nan,
+            "guide": raw["price"]}))
+    obs = pd.concat(parts, ignore_index=True).dropna(subset=["obs"])
+    obs = obs[(obs["obs"] / obs["guide"]).between(MIN_RATIO, MAX_RATIO)]
+    obs["w"] = obs["vol"].where(obs["vol"] > 0)
+    obs["pw"] = obs["obs"] * obs["w"]
+
+    g = obs.groupby(["day", "id"])
+    daily = pd.DataFrame({"trade_price": (g["pw"].sum(min_count=1) / g["w"].sum(min_count=1))
+                          .fillna(g["obs"].mean()),
+                          "trade_volume": g["w"].sum(min_count=1).fillna(0)})
+    s = obs.groupby(["day", "id", "side"])
+    price = ((s["pw"].sum(min_count=1) / s["w"].sum(min_count=1)).fillna(s["obs"].mean())
+             .unstack("side"))
+    vol = s["w"].sum(min_count=1).unstack("side").fillna(0)
+    daily["buy_price"], daily["sell_price"] = price.get("buy"), price.get("sell")
+    daily["buy_volume"], daily["sell_volume"] = vol.get("buy"), vol.get("sell")
+    daily[["buy_volume", "sell_volume"]] = daily[["buy_volume", "sell_volume"]].fillna(0)
+    return daily[daily["trade_volume"] >= MIN_DAY_VOLUME].reset_index()
+
+
+def add_trade_columns(df, clean, horizons):
+    """
+    Adds to df: the trade inputs (gap, trade_mom_5d, spread), trades per day
+    (total and per side), and roundtrip_{h}d for each horizon.
+
+    roundtrip_{h}d is the return the model learns and is scored on, kept
+    conservative: buy on day d+1 at the HIGHER of that day's instant-buy and
+    instant-sell prices, sell on day d+1+h at the LOWER of the two, minus the
+    2% tax. It needs instant-buys on the entry day and instant-sells on the
+    exit day.
+    """
+    days = range(int(clean["day"].min()), int(clean["day"].max()) + 1)
+
+    def wide(col, fill=False):
+        w = clean.pivot(index="day", columns="id", values=col).reindex(days)
+        return w.ffill(limit=MAX_FILL) if fill else w
+
+    logp = np.log(wide("trade_price", fill=True))
+    cols = logp.columns
+    lb = np.log(wide("buy_price")).reindex(columns=cols)
+    ls = np.log(wide("sell_price")).reindex(columns=cols)
+
+    def per_day(col):
+        v = wide(col).reindex(columns=cols).fillna(0)
+        return v.rolling(VOLUME_DAYS, min_periods=1).mean() * 24 / len(HOURS)
+
+    tables = {
+        "trade_logp": logp,
+        "trade_mom_5d": logp - logp.shift(5),
+        # same-day buy vs sell only, never below 0
+        "spread": (lb - ls).clip(lower=0).ffill(limit=MAX_FILL),
+        "trades_per_day": per_day("trade_volume"),
+        "buys_per_day": per_day("buy_volume"),
+        "sells_per_day": per_day("sell_volume"),
+    }
+    entry = np.fmax(lb, ls).where(lb.notna())
+    exit_ = np.fmin(lb, ls).where(ls.notna())
+    for h in horizons:
+        tables[f"roundtrip_{h}d"] = (exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX)
+                                     - entry.shift(-1))
+
+    # look each row's value up by position (row = its day, column = its item)
+    rows = (df["day"] - days.start).to_numpy()
+    colpos = cols.get_indexer(df["id"])
+    ok = (rows >= 0) & (rows < len(days)) & (colpos >= 0)
+    for name, t in tables.items():
+        arr, vals = t.to_numpy(), np.full(len(df), np.nan)
+        vals[ok] = arr[rows[ok], colpos[ok]]
+        df[name] = vals
+    df["gap"] = df["trade_logp"] - df["log_price"]          # log(trade / guide)
+    for c in ["trades_per_day", "buys_per_day", "sells_per_day"]:
+        df[c] = df[c].fillna(0)
+    return df.drop(columns=["trade_logp"])
+
+
+def item_spreads(df, clean):
+    """
+    Each item's typical round-trip cost before tax: the median same-day
+    log(instant-buy / instant-sell). Items with under 10 such days get their
+    price range's median.
+    """
+    c = clean.dropna(subset=["buy_price", "sell_price"])
+    c = c.assign(spread=np.log(c["buy_price"] / c["sell_price"]).clip(lower=0))
+    stats = c.groupby("id")["spread"].agg(["median", "count"])
+    own = stats.loc[stats["count"] >= 10, "median"]
+    item_bucket = pd.cut(df.groupby("id")["price"].median(), bins=PRICE_BINS,
+                         labels=PRICE_LABELS, right=False)
+    by_bucket = own.groupby(item_bucket.reindex(own.index), observed=True).median()
+    fallback = item_bucket.map(by_bucket).astype("float64")
+    return own.reindex(item_bucket.index).fillna(fallback)
+
+
+def item_info():
+    """id -> name and GE buy limit, from items.csv (empty if it's missing)."""
+    if not ITEMS_CSV.exists():
+        return pd.DataFrame(columns=["name", "buy_limit"])
+    items = pd.read_csv(ITEMS_CSV, usecols=lambda c: c in ("id", "name", "limit"))
+    items = items.rename(columns={"limit": "buy_limit"})
+    return items.set_index(items["id"].astype(str)).drop(columns="id")
+
+
+def as_date(day):
+    return pd.to_datetime(int(day) * DAY, unit="s").strftime("%Y-%m-%d")
+
+
+def to_day(date):
+    """'YYYY-MM-DD' -> days since 1970."""
+    return (pd.Timestamp(date) - pd.Timestamp("1970-01-01")) // pd.Timedelta(days=1)
