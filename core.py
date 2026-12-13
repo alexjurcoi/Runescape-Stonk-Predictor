@@ -24,6 +24,27 @@ DAY = 86400
 
 # ------------------------------------------------------------------ settings
 SELL_TAX = 0.02            # RS3 GE tax: 2% of the sale price, paid by the seller
+# backtest.py writes the price ranges that passed; picks.py only picks in those
+APPROVED_FILE = DATA / "approved_ranges.csv"
+MIN_PRICE = 100        # skip items under 100 gp: a 1 gp tick is 1%+ there, so returns are noise
+PASS_PROFIT, PASS_WIN = 0.0, 60.0      # a range passes: profit % > 0 and win % >= 60
+PASS_PICKS = 100                       # ... and the result rests on at least 100 picks
+MAX_GAIN = 1.0         # in profit/win %, a single trade counts as at most +100% (glitch guard)
+MIN_AGE_DAYS = 30      # skip items in their first 30 days: new items' prices are still settling
+
+# two ways to do the same round trip (the model is trained separately for each):
+#   instant  buy at once at the instant-buy price, sell at once at the instant-sell price:
+#            you PAY the spread, but the trade always happens
+#   patient  buy offer at the instant-sell price, sell offer at the instant-buy price:
+#            you EARN the spread, but only if the offers fill (counted as filled when
+#            the item traded on that side that day)
+STRATEGIES = ["instant", "patient"]
+
+
+def target(strategy, h):
+    """Name of the return column for a strategy and hold length."""
+    return f"{'roundtrip' if strategy == 'instant' else 'patient'}_{h}d"
+
 
 PRICE_BINS = [0, 10_000, 100_000, 500_000, 1_000_000, 2_000_000, 5_000_000,
               15_000_000, 50_000_000, 500_000_000, np.inf]
@@ -87,6 +108,11 @@ def top_mask(frame, score="pred"):
     return by.rank(ascending=False, method="first") <= k
 
 
+def tradable(frame):
+    """Rows you could really trade: enough trades on both sides, 100+ gp, not brand new."""
+    return is_liquid(frame) & (frame["price"] >= MIN_PRICE) & (frame["age_days"] >= MIN_AGE_DAYS)
+
+
 def is_liquid(frame):
     return ((frame["trades_per_day"] >= MIN_TRADES_PER_DAY)
             & (frame["buys_per_day"] >= MIN_SIDE_TRADES)
@@ -137,6 +163,11 @@ def clean_trades(df):
     vol = s["w"].sum(min_count=1).unstack("side").fillna(0)
     daily["buy_price"], daily["sell_price"] = price.get("buy"), price.get("sell")
     daily["buy_volume"], daily["sell_volume"] = vol.get("buy"), vol.get("sell")
+    # for patient offers, the cautious prices: the HIGHEST hourly instant-sell price
+    # (a buy offer there would have been at the top of the queue) and the LOWEST
+    # hourly instant-buy price (a sell offer there would have been at the front)
+    daily["sell_price_max"] = s["obs"].max().unstack("side").get("sell")
+    daily["buy_price_min"] = s["obs"].min().unstack("side").get("buy")
     daily[["buy_volume", "sell_volume"]] = daily[["buy_volume", "sell_volume"]].fillna(0)
     return daily[daily["trade_volume"] >= MIN_DAY_VOLUME].reset_index()
 
@@ -162,6 +193,8 @@ def add_trade_columns(df, clean, horizons):
     cols = logp.columns
     lb = np.log(wide("buy_price")).reindex(columns=cols)
     ls = np.log(wide("sell_price")).reindex(columns=cols)
+    lb_min = np.log(wide("buy_price_min")).reindex(columns=cols)
+    ls_max = np.log(wide("sell_price_max")).reindex(columns=cols)
 
     def per_day(col):
         v = wide(col).reindex(columns=cols).fillna(0)
@@ -179,8 +212,13 @@ def add_trade_columns(df, clean, horizons):
     entry = np.fmax(lb, ls).where(lb.notna())
     exit_ = np.fmin(lb, ls).where(ls.notna())
     for h in horizons:
-        tables[f"roundtrip_{h}d"] = (exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX)
-                                     - entry.shift(-1))
+        tables[target("instant", h)] = (exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX)
+                                        - entry.shift(-1))
+        # patient: buy offer on d+1 at that day's highest hourly instant-sell price
+        # (needs instant-sells that day), sell offer on d+1+h at that day's lowest
+        # hourly instant-buy price (needs instant-buys that day)
+        tables[target("patient", h)] = (lb_min.shift(-(1 + h)) + np.log(1 - SELL_TAX)
+                                        - ls_max.shift(-1))
 
     # look each row's value up by position (row = its day, column = its item)
     rows = (df["day"] - days.start).to_numpy()
@@ -216,7 +254,7 @@ def item_spreads(df, clean):
 def item_info():
     """id -> name and GE buy limit, from items.csv (empty if it's missing)."""
     if not ITEMS_CSV.exists():
-        return pd.DataFrame(columns=["name", "buy_limit"])
+        return pd.DataFrame(columns=["name", "buy_limit"], index=pd.Index([], dtype=str))
     items = pd.read_csv(ITEMS_CSV, usecols=lambda c: c in ("id", "name", "limit"))
     items = items.rename(columns={"limit": "buy_limit"})
     return items.set_index(items["id"].astype(str)).drop(columns="id")
