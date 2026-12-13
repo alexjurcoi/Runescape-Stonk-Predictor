@@ -7,6 +7,8 @@ core.py - the shared pieces used by backtest.py and picks.py. Not run directly.
   - trade inputs and the round-trip return the model learns
   - the one model (gradient-boosted trees) and how picks are chosen
 """
+import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -29,9 +31,12 @@ APPROVED_FILE = DATA / "approved_ranges.csv"
 MIN_PRICE = 100        # skip items under 100 gp: a 1 gp tick is 1%+ there, so returns are noise
 PASS_PROFIT, PASS_WIN = 0.0, 60.0      # a range passes: profit % > 0 and win % >= 60
 PASS_PICKS = 100                       # ... and the result rests on at least 100 picks
-# your override: picks.py also picks in every range up to this price, even where the
-# backtest didn't pass it (items above the price are skipped). None = test results only.
-OPEN_UP_TO = 20_000_000
+# your override: picks.py also picks in ranges that didn't fully pass the backtest (too few
+# picks or win % under PASS_WIN), as long as they still made money (profit % > 0) and the
+# model ranked items better than random (skill > 0) there. OPEN_UP_TO caps the price of
+# items in those opened ranges (None = no cap). Set OPEN_RANGES = False for passed ranges only.
+OPEN_RANGES = True
+OPEN_UP_TO = None
 # a round trip only counts if enough of the item traded on its buy day and its sell day,
 # on the side you trade against (amount of items, that day alone). Without this, one
 # odd trade on a thin day can fake a huge gain (or loss).
@@ -41,8 +46,8 @@ MIN_AGE_DAYS = 30      # skip items in their first 30 days: new items' prices ar
 # how much to buy: one buy limit (per 4 hours), but never more than this share of a
 # day's traded amount, since buying more than that would push the price up on you
 MAX_SHARE_OF_VOLUME = 0.10
-# a pick must be expected to make at least this much gold (picks.py), and the
-# "big winner" line in backtest.py --diagnose
+# the "big winner" line in backtest.py --diagnose (picks.py itself has no gold minimum:
+# filter by expected profit and investment in the dashboard)
 MIN_GP_PROFIT = 2_000_000
 
 # two ways to do the same round trip (the model is trained separately for each):
@@ -52,6 +57,8 @@ MIN_GP_PROFIT = 2_000_000
 #            you EARN the spread, but only if the offers fill (counted as filled when
 #            the item traded on that side that day)
 STRATEGIES = ["instant", "patient"]
+# hold lengths (days) that backtest.py tests and picks.py makes picks for
+PICK_HORIZONS = [5, 10, 15, 30]
 
 
 def target(strategy, h):
@@ -67,8 +74,11 @@ PRICE_LABELS = ["<10k", "10k-100k", "100k-500k", "500k-1M", "1M-2M", "2M-5M",
 TOP_FRAC, MIN_TOP = 0.10, 3          # picks: best 10% of each price range each day, at least 3
 
 # volume filter: only items you could really buy and sell
-MIN_TRADES_PER_DAY = 20              # average over the last VOLUME_DAYS days...
-MIN_SIDE_TRADES = 10                 # ...with at least this many on each side
+# enough trading to buy and sell: the amount traded per day (average over the last
+# VOLUME_DAYS days) must reach the tier's minimum, with at least half of it on each side.
+# Expensive items trade less, so their tier is lower.
+LIQUIDITY_TIERS = [(10_000_000, 25),      # items up to 10m: 25+ a day (12+ each side)
+                   (float("inf"), 10)]    # items above 10m: 10+ a day (5+ each side)
 VOLUME_DAYS = 14
 
 # trade-price cleaning
@@ -99,8 +109,13 @@ def fit(train, target, features, min_samples_leaf):
 
 
 def rank_corr_by_day(frame, a="pred", b="ret"):
+    """Average over days of the Spearman (rank) correlation between columns a and b."""
+    return daily_rank_corr(frame, a, b).mean()
+
+
+def daily_rank_corr(frame, a="pred", b="ret"):
     """
-    Average over days of the Spearman (rank) correlation between columns a and b.
+    The Spearman (rank) correlation between columns a and b, for each day.
     Ranks within each day, then correlates the ranks, for all days at once.
     Days where either column is all the same are left out.
     """
@@ -111,7 +126,7 @@ def rank_corr_by_day(frame, a="pred", b="ret"):
     db = rb - rb.groupby(d["day"]).transform("mean")
     num = (da * db).groupby(d["day"]).sum()
     den = np.sqrt((da ** 2).groupby(d["day"]).sum() * (db ** 2).groupby(d["day"]).sum())
-    return (num / den.where(den > 0)).mean()
+    return (num / den.where(den > 0)).dropna()
 
 
 def top_mask(frame, score="pred"):
@@ -132,10 +147,20 @@ def tradable(frame):
     return is_liquid(frame) & (frame["price"] >= MIN_PRICE) & (frame["age_days"] >= MIN_AGE_DAYS)
 
 
+def min_trades(price):
+    """The amount an item must trade per day, by its price (LIQUIDITY_TIERS)."""
+    price = np.asarray(price, dtype="float64")
+    need = np.full(price.shape, LIQUIDITY_TIERS[-1][1], dtype="float64")
+    for top, n in reversed(LIQUIDITY_TIERS):
+        need = np.where(price <= top, n, need)
+    return need
+
+
 def is_liquid(frame):
-    return ((frame["trades_per_day"] >= MIN_TRADES_PER_DAY)
-            & (frame["buys_per_day"] >= MIN_SIDE_TRADES)
-            & (frame["sells_per_day"] >= MIN_SIDE_TRADES))
+    need = min_trades(frame["price"])
+    return ((frame["trades_per_day"] >= need)
+            & (frame["buys_per_day"] >= np.floor(need / 2))
+            & (frame["sells_per_day"] >= np.floor(need / 2)))
 
 
 # -------------------------------------------------------------------- data
@@ -147,13 +172,40 @@ def load_dataset(path, columns=None):
     return df
 
 
+TRADES_CACHE = DATA / "trades_clean.parquet"   # clean_trades' result, reused until data changes
+
+
 def clean_trades(df):
     """
     Hourly trade prices -> one row per item per day: instant-buy price, instant-sell
     price, average price, and trades on each side. Junk hours (far from the guide
     price) and days with almost no trades are dropped.
+
+    Rebuilding this reads every saved hour of trades, so the result is saved to
+    TRADES_CACHE and reused by later runs until the trade files, the dataset or the
+    cleaning settings change.
     """
+    t0 = time.time()
     files = sorted(RAW_DIR.glob("*.parquet"))
+    key = json.dumps({"files": len(files),
+                      "newest": max((f.stat().st_mtime for f in files), default=0),
+                      "rows": len(df), "days": [int(df["day"].min()), int(df["day"].max())],
+                      "settings": [MIN_RATIO, MAX_RATIO, MIN_DAY_VOLUME]})
+    key_file = TRADES_CACHE.with_suffix(".key")
+    if TRADES_CACHE.exists() and key_file.exists() and key_file.read_text() == key:
+        daily = pd.read_parquet(TRADES_CACHE)
+        daily["id"] = daily["id"].astype(df["id"].dtype)
+        print(f"trade table: loaded from cache ({time.time() - t0:.0f}s)")
+        return daily
+    daily = _clean_trades(df, files)
+    daily.to_parquet(TRADES_CACHE, index=False)
+    key_file.write_text(key)
+    print(f"trade table: rebuilt from {len(files)} days of hourly trades and saved for next "
+          f"time ({time.time() - t0:.0f}s)")
+    return daily
+
+
+def _clean_trades(df, files):
     raw = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     raw["day"] = raw["snapshot_time"] // DAY
     raw["id"] = raw["id"].astype(df["id"].dtype)

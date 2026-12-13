@@ -36,18 +36,20 @@ Run:  python backtest.py          10-day tests only (all that picks.py uses)
                                   2m+ in 10 days, and which step of picks.py removed them
 """
 import sys
+import time
 
 import numpy as np
 import pandas as pd
 
 from core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, BIG_GAIN, MIN_FILL_TRADES,
-                  MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, OPEN_UP_TO, PRICE_BINS, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
+                  MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, OPEN_RANGES, OPEN_UP_TO, PRICE_BINS, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
                   SELL_TAX, STRATEGIES, TRADE_FEATURES, add_trade_columns, as_date,
                   clean_trades, fit, item_info, item_spreads, load_dataset, rank_corr_by_day,
-                  target, to_day, top_mask, tradable)
+                  target, to_day, top_mask, tradable, PICK_HORIZONS, daily_rank_corr)
 
-SHORT_H = 10
-SHORT_TEST_DAYS = 90
+SHORT_H = 10               # the hold length --diagnose looks at
+SHORT_TEST_DAYS = 90       # test on the last 90 days (less for long holds: see MIN_TRAIN_DAYS)
+MIN_TRAIN_DAYS = 30        # each test needs at least this many days of finished trades to learn from
 RETRAIN_EVERY = 7
 LONG_HORIZONS = [90, 180]
 LONG_TEST_YEARS = 4
@@ -57,12 +59,24 @@ GE_SETTLE_DAYS = 60        # long holds starting this soon after the change are 
 DETAILS_FILE = DATA / "backtest_details.csv"
 PICKS_FILE = DATA / "backtest_picks.parquet"   # every backtest pick, for checking
 PICKS_LOG = []
-ALL_TESTED = {}            # strategy -> every 10-day test row with its prediction (for --diagnose)
+TIMES = {}                 # step -> seconds, printed at the end
+TEST_SPAN = {}             # hold days -> (first, last) test day
+ALL_TESTED = {}            # (hold days, strategy) -> every short-test row with its prediction (for --diagnose)
 DIAG_FILE = DATA / "diagnose_winners.csv"
 DIAG_TOP_N = 20            # the "rank by expected gold" check keeps this many per day
 
 
-def summarize(t, label, unit, block_days):
+def skill_ci(frame):
+    """Skill and a rough 95% range for it, from the weekly averages of the daily skill."""
+    daily = daily_rank_corr(frame)
+    if daily.empty:
+        return np.nan, np.nan, np.nan
+    weekly = daily.groupby(daily.index // 7).mean()
+    half = 1.96 * weekly.std() / np.sqrt(len(weekly)) if len(weekly) > 1 else np.nan
+    return daily.mean(), daily.mean() - half, daily.mean() + half
+
+
+def summarize(t, label, unit, block_days, hold_days=None, strategy=None):
     """Profit %, win %, and details per price range, from predictions `t` (pred, ret)."""
     t = t.copy()
     # a pick = in the top 10% of its price range that day AND expected to make money
@@ -78,12 +92,15 @@ def summarize(t, label, unit, block_days):
         if p.empty:
             continue
         by_block = p.groupby("block")["ret"].mean()
+        skill, lo, hi = skill_ci(a)
         rows.append({
             "horizon": label, "unit": unit, "bucket": b,
+            "hold_days": hold_days, "strategy": strategy,
+            "skill_lo": lo, "skill_hi": hi,
             "profit_%": p["ret"].mean() * 100,
             "win_%": (by_block > 0).mean() * 100,
             "market_%": a["ret"].mean() * 100,
-            "rank_corr": rank_corr_by_day(a),
+            "rank_corr": skill,
             "items_per_day": a.groupby("day").size().mean(),
             "periods": len(by_block),
             "picks": len(p),
@@ -93,31 +110,42 @@ def summarize(t, label, unit, block_days):
 
 # ---------------------------------------------------------- 10-day, real prices
 def short_test():
+    t0 = time.time()
     df = load_dataset(DATASET_ALL)
     clean = clean_trades(df)
-    df = add_trade_columns(df, clean, [SHORT_H])
+    df = add_trade_columns(df, clean, PICK_HORIZONS)
+    TIMES["loading data"] = time.time() - t0
     results = []
-    for strategy in STRATEGIES:
-        tgt = target(strategy, SHORT_H)
-        rows = df[df[tgt].notna()]
-        last = int(rows["day"].max())
-        first = last - SHORT_TEST_DAYS + 1
-        out = []
-        for cut in range(first, last + 1, RETRAIN_EVERY):
-            # a round trip from day d ends on d+1+h; train only on ones finished before cut
-            train = rows[rows["day"] + 1 + SHORT_H < cut]
-            test = rows[(rows["day"] >= cut) & (rows["day"] < cut + RETRAIN_EVERY)]
-            if train.empty or test.empty:
+    for h in PICK_HORIZONS:
+        t0 = time.time()
+        for strategy in STRATEGIES:
+            tgt = target(strategy, h)
+            rows = df[df[tgt].notna()]
+            last = int(rows["day"].max())
+            # the last 90 days, but leave at least MIN_TRAIN_DAYS of finished trades to learn from
+            first = max(last - SHORT_TEST_DAYS + 1, int(rows["day"].min()) + MIN_TRAIN_DAYS + 1 + h)
+            out = []
+            for cut in range(first, last + 1, RETRAIN_EVERY):
+                # a round trip from day d ends on d+1+h; train only on ones finished before cut
+                train = rows[rows["day"] + 1 + h < cut]
+                test = rows[(rows["day"] >= cut) & (rows["day"] < cut + RETRAIN_EVERY)]
+                if train.empty or test.empty:
+                    continue
+                model = fit(train, tgt, TRADE_FEATURES, min_samples_leaf=200)
+                # predict every row (tradable or not) so --diagnose can see what the filters removed
+                out.append(test.assign(pred=model.predict(test[TRADE_FEATURES]),
+                                       ret=np.expm1(test[tgt]), tradable=tradable(test),
+                                       trades_in=test[tgt + "_in"], trades_out=test[tgt + "_out"]))
+            if not out:
+                print(f"{h}-day {strategy}: not enough trade history to test yet")
                 continue
-            model = fit(train, tgt, TRADE_FEATURES, min_samples_leaf=200)
-            # predict every row (tradable or not) so --diagnose can see what the filters removed
-            out.append(test.assign(pred=model.predict(test[TRADE_FEATURES]),
-                                   ret=np.expm1(test[tgt]), tradable=tradable(test),
-                                   trades_in=test[tgt + "_in"], trades_out=test[tgt + "_out"]))
-        t_all = pd.concat(out)
-        ALL_TESTED[strategy] = t_all
-        t = t_all[t_all["tradable"]]
-        results.append(summarize(t, f"{SHORT_H}d {strategy}", "weeks", block_days=7))
+            t_all = pd.concat(out)
+            ALL_TESTED[(h, strategy)] = t_all
+            TEST_SPAN[h] = (first, last)
+            t = t_all[t_all["tradable"]]
+            results.append(summarize(t, f"{h}d {strategy}", "weeks", block_days=7,
+                                     hold_days=h, strategy=strategy))
+        TIMES[f"{h}-day tests"] = time.time() - t0
     return pd.concat(results), clean
 
 
@@ -163,7 +191,7 @@ def long_test(clean_all):
             out.append(test.assign(pred=model.predict(test[GUIDE_FEATURES]),
                                    ret=np.expm1(test["net"])))
         t = pd.concat(out)
-        results.append(summarize(t, f"{h}d", "months", block_days=30))
+        results.append(summarize(t, f"{h}d", "months", block_days=30, hold_days=h))
     return pd.concat(results)
 
 
@@ -192,7 +220,6 @@ def diagnose(strategy, t_all, approved):
         ("price range not approved", ~t["bucket"].isin(approved)),
         ("not in the model's top 10%", ~top),
         ("model predicted a loss", t["pred"] <= 0),
-        (f"expected gp under {MIN_GP_PROFIT / 1e6:g}m", t["expected_gp"] < MIN_GP_PROFIT),
     ]
     t["stage"] = "PICKED"
     for label, fails in reversed(steps):          # reversed, so the FIRST failing step wins
@@ -277,6 +304,7 @@ def big_gains(picks):
 
 
 def main():
+    start = time.time()
     short, clean = short_test()
     long_ = long_test(clean) if "--long" in sys.argv else pd.DataFrame()
     res = pd.concat([short, long_], ignore_index=True)
@@ -284,46 +312,70 @@ def main():
     picks = pd.concat(PICKS_LOG, ignore_index=True)
     picks.to_parquet(PICKS_FILE, index=False)
 
-    print("\n=== RESULTS: how the model's picks would have done over the last 90 days ===")
-    print("Purpose: is the model good enough to trust, and in which price ranges?")
+    print("\n=== RESULTS: how the model's picks would have done in the past ===")
+    print("Purpose: is the model good enough to trust, for which hold length and price ranges?")
     print("  instant = buy and sell at once (you pay the spread); patient = buy and sell")
     print("            offers (you earn the spread, if they fill)")
     print("profit % = average return per pick after all costs   win % = share of weeks "
           "(months for 90d/180d) in profit")
     print("skill    = how well the model ranks items (0 = random, 1 = perfect; 0.05+ is useful)")
-    for h in dict.fromkeys(res["horizon"]):
-        r = res[res["horizon"] == h].set_index("bucket")
-        show = pd.DataFrame({"profit %": r["profit_%"].round(1),
-                             "win %": r["win_%"].round(0).astype(int),
-                             r["unit"].iloc[0]: r["periods"],
-                             "picks": r["picks"],
+    short_res = res[res["hold_days"].isin(PICK_HORIZONS) & res["strategy"].notna()]
+    for h in PICK_HORIZONS:
+        r = short_res[short_res["hold_days"] == h]
+        if r.empty:
+            continue
+        first, last = TEST_SPAN[h]
+        table = pd.DataFrame(index=[b for b in PRICE_LABELS if b in set(r["bucket"])])
+        for strategy in STRATEGIES:
+            x = r[r["strategy"] == strategy].set_index("bucket")
+            table[f"{strategy} profit %"] = x["profit_%"].round(1)
+            table[f"{strategy} win %"] = x["win_%"].round(0).astype("Int64")
+            table[f"{strategy} picks"] = x["picks"].astype("Int64")
+            table[f"{strategy} skill"] = x["rank_corr"].round(2)
+        print(f"\n{h}-day hold (tested {as_date(first)} to {as_date(last)}, "
+              f"{(last - first) // 7 + 1} weeks)")
+        print(table.to_string(na_rep="-"))
+    long_res = res[~res.index.isin(short_res.index)]
+    for h in dict.fromkeys(long_res["horizon"]):
+        r = long_res[long_res["horizon"] == h].set_index("bucket")
+        show = pd.DataFrame({"profit %": r["profit_%"].round(1), "win %": r["win_%"].round(0),
+                             "months": r["periods"], "picks": r["picks"],
                              "skill": r["rank_corr"].round(2)})
         show.index.name = None
-        print(f"\n{h}")
+        print(f"\n{h} hold, guide prices")
         print(show.to_string())
 
-    # which ranges (and which way of trading) picks.py may use: the 10-day results
-    short_res = res[res["horizon"].str.startswith(f"{SHORT_H}d ")].copy()
-    short_res["strategy"] = short_res["horizon"].str.split().str[1]
+    # which ranges (and which way of trading) picks.py may use, per hold length
+    short_res = short_res.copy()
     short_res["passed"] = ((short_res["profit_%"] > PASS_PROFIT) & (short_res["win_%"] >= PASS_WIN)
                            & (short_res["picks"] >= PASS_PICKS))
-    # your override: ranges starting below OPEN_UP_TO are opened even if they didn't pass
-    low = dict(zip(PRICE_LABELS, PRICE_BINS))
-    opened = (short_res["bucket"].map(low) < OPEN_UP_TO) if OPEN_UP_TO else False
+    # your override: ranges that still made money with a better-than-random ranking are
+    # opened even if they didn't pass (too few picks, or win % too low)
+    opened = False
+    if OPEN_RANGES:
+        low = dict(zip(PRICE_LABELS, PRICE_BINS))
+        opened = (short_res["profit_%"] > 0) & (short_res["rank_corr"] > 0)
+        if OPEN_UP_TO:
+            opened &= short_res["bucket"].map(low) < OPEN_UP_TO
     ok = short_res[short_res["passed"] | opened].copy()
     ok["passed"] = ok["passed"].map({True: "yes", False: "no (opened)"})
-    ok[["strategy", "bucket", "passed", "profit_%", "win_%", "picks", "rank_corr"]].to_csv(
-        APPROVED_FILE, index=False)
+    ok["hold_days"] = ok["hold_days"].astype(int)
+    ok[["hold_days", "strategy", "bucket", "passed", "profit_%", "win_%", "picks", "rank_corr",
+        "skill_lo", "skill_hi"]].to_csv(APPROVED_FILE, index=False)
     print("\n=== APPROVED RANGES ===")
-    print("Purpose: picks.py only picks in these ranges, with the way of trading that did best;")
-    print(f"a range passes with profit % > {PASS_PROFIT:g}, win % >= {PASS_WIN:g} and "
-          f"{PASS_PICKS}+ picks (saved to {APPROVED_FILE.name})")
-    for strategy in STRATEGIES:
-        b = ok.loc[(ok["strategy"] == strategy) & (ok["passed"] == "yes"), "bucket"]
-        print(f"  {strategy:<8} {', '.join(b) or 'none'}")
-    if OPEN_UP_TO:
-        print(f"  also opened by you (OPEN_UP_TO in core.py): every range up to "
-              f"{OPEN_UP_TO / 1e6:g}m, using the better way of trading there")
+    print("Purpose: for each hold length, picks.py only picks in these ranges, with the way of")
+    print(f"trading that did best; a range passes with profit % > {PASS_PROFIT:g}, win % >= "
+          f"{PASS_WIN:g} and {PASS_PICKS}+ picks (saved to {APPROVED_FILE.name})")
+    for h in PICK_HORIZONS:
+        for strategy in STRATEGIES:
+            b = ok.loc[(ok["hold_days"] == h) & (ok["strategy"] == strategy)
+                       & (ok["passed"] == "yes"), "bucket"]
+            print(f"  {h:>2}-day {strategy:<8} {', '.join(b) or 'none'}")
+    if OPEN_RANGES:
+        n_open = (ok["passed"] != "yes").sum()
+        print(f"  also opened by you (OPEN_RANGES in core.py): {n_open} more range/way pairs that "
+              f"made money (profit % > 0, skill > 0) but had too few picks or too low a win %"
+              + (f", up to {OPEN_UP_TO / 1e6:g}m" if OPEN_UP_TO else ""))
 
     if "--diagnose" in sys.argv:
         print(f"\n=== DIAGNOSE: the real {MIN_GP_PROFIT / 1e6:g}m+ winners and what happened "
@@ -331,17 +383,23 @@ def main():
         print(f"Purpose: with hindsight, find every item that really made {MIN_GP_PROFIT / 1e6:g}m+ "
               f"over a 10-day hold (sized like picks.py),")
         print("and check whether the model saw it coming or a picks.py rule threw it away.")
-        print("  where they were lost  the first picks.py step that removed each winner")
+        print("  where they were lost  the first picks.py step that removed each winner "
+              "(PICKED = in the picks list)")
         print("  model's ranking       where it ranked the winners that day "
               "(0% = top, 50% = random)")
         print("  current rules /       the gold the picks would have made: today's rules, or")
         print(f"  top {DIAG_TOP_N} by expected gold  simply the {DIAG_TOP_N} items a day with "
               f"the most expected gold")
         for strategy in STRATEGIES:
-            diagnose(strategy, ALL_TESTED[strategy],
-                     ok.loc[ok["strategy"] == strategy, "bucket"].tolist())   # incl. opened
+            if (SHORT_H, strategy) in ALL_TESTED:
+                diagnose(strategy, ALL_TESTED[(SHORT_H, strategy)],
+                         ok.loc[(ok["strategy"] == strategy) & (ok["hold_days"] == SHORT_H),
+                                "bucket"].tolist())   # incl. opened
         print(f"\n(every winner, with the step that removed it: {DIAG_FILE.name})")
         big_gains(picks)
+
+    print("\ntime: " + ", ".join(f"{k} {v:.0f}s" for k, v in TIMES.items())
+          + f", total {time.time() - start:.0f}s")
 
     # big gains are kept in full; this line just says how many there were
     big = picks[picks["ret"] > BIG_GAIN]

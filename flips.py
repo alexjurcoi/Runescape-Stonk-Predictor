@@ -48,6 +48,7 @@ COLUMN_NOTES = """\
 # buys, sells        instant-buys and instant-sells in the window (both matter: a flip needs each side)
 # buy_limit          GE buy limit (per 4 hours)
 # qty                suggested amount: one buy limit, at most {share:.0%} of the thinner side's trades
+# gp_to_invest       qty x instasell: the gold your buy offer ties up
 # potential_profit   profit x qty, if both offers fill
 # last_trade_h_ago   hours since the item last traded
 """
@@ -117,13 +118,15 @@ def flips(items):
     limit = f["buy_limit"].astype("float64").fillna(np.inf)
     thinner = f[["buys", "sells"]].min(axis=1) * 24 / WINDOW_HOURS     # per day
     f["qty"] = np.floor(np.minimum(limit, FLIP_SHARE * thinner))
+    f["gp_to_invest"] = f["qty"] * f["instasell"]
     f["potential_profit"] = f["profit"] * f["qty"]
     f = f[f["qty"] >= 1].sort_values("potential_profit", ascending=False)
-    for c in ["instabuy", "instasell", "margin", "profit", "potential_profit"]:
+    for c in ["instabuy", "instasell", "margin", "profit", "gp_to_invest", "potential_profit"]:
         f[c] = f[c].round(0)
     f = f.reset_index().rename(columns={"index": "id"})
     return f[["id", "name", "instabuy", "instasell", "margin", "tax", "profit", "roi_%",
-              "buys", "sells", "buy_limit", "qty", "potential_profit", "last_trade_h_ago"]]
+              "buys", "sells", "buy_limit", "qty", "gp_to_invest", "potential_profit",
+              "last_trade_h_ago"]]
 
 
 def main():
@@ -149,7 +152,7 @@ def main():
     print(f"qty = one buy limit, at most {FLIP_SHARE:.0%} of the thinner side's daily trades")
     print("best case: assumes your buy offer fills at instasell and your sell offer at instabuy\n")
     show = f.head(SHOW).copy()
-    for c in ["instabuy", "instasell", "margin", "tax", "profit", "potential_profit"]:
+    for c in ["instabuy", "instasell", "margin", "tax", "profit", "gp_to_invest", "potential_profit"]:
         show[c] = show[c].map("{:,.0f}".format)
     print(show.to_string(index=False))
     print(f"\n(all of them in {path.name})")
