@@ -1,0 +1,12 @@
+# what the program needs (python -m pip install -r requirements.txt)
+numpy
+pandas
+pyarrow
+scikit-learn
+joblib
+requests
+dash
+plotly
+pywebview
+# only for building the installer
+pyinstaller
