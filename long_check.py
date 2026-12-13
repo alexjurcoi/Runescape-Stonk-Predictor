@@ -120,11 +120,15 @@ def proxy_check(df, clean, spread):
     sell = clean.pivot(index="day", columns="id", values="sell_price")
     days = range(min(buy.index.min(), sell.index.min()), max(buy.index.max(), sell.index.max()) + 1)
     lb, ls = np.log(buy.reindex(days)), np.log(sell.reindex(days).reindex(columns=buy.columns))
+    # conservative, as in trade_check.py: enter at the higher of the day's two
+    # prices (needs instant-buys that day), exit at the lower (needs instant-sells)
+    entry = np.fmax(lb, ls).where(lb.notna())
+    exit_ = np.fmin(lb, ls).where(ls.notna())
     print(f"\nProxy check: guide-based net return vs REAL round trip "
-          f"(buy at instant-buy on day d+{ENTRY_DELAY}, sell at instant-sell h days later, "
-          f"minus {SELL_TAX:.0%} tax)")
+          f"(buy on day d+{ENTRY_DELAY} at the higher trade price, sell h days later at "
+          f"the lower one, minus {SELL_TAX:.0%} tax)")
     for h in HORIZONS:
-        real = (ls.shift(-(ENTRY_DELAY + h)) - lb.shift(-ENTRY_DELAY) + np.log(1 - SELL_TAX))
+        real = (exit_.shift(-(ENTRY_DELAY + h)) - entry.shift(-ENTRY_DELAY) + np.log(1 - SELL_TAX))
         real = (real.rename_axis(index="day", columns="id").reset_index()
                     .melt(id_vars="day", var_name="id", value_name="real").dropna())
         if real.empty:

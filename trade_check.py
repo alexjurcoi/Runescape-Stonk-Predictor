@@ -105,6 +105,17 @@ TEST_PERIODS = 2
 # Training still uses every item.
 MIN_TRADES_PER_DAY = 20
 VOLUME_DAYS = 14
+# ...and enough on EACH side: instant-buys (people selling to you now) and
+# instant-sells (people buying from you now). An item bought 20 times a day
+# but almost never sold into can't be exited quickly.
+MIN_SIDE_TRADES = 10
+
+
+def is_liquid(frame):
+    """True for rows of items traded enough, in total and on both sides."""
+    return ((frame["trades_per_day"] >= MIN_TRADES_PER_DAY)
+            & (frame["buys_per_day"] >= MIN_SIDE_TRADES)
+            & (frame["sells_per_day"] >= MIN_SIDE_TRADES))
 
 # Part A (the guide-trained model vs real prices) is settled, so it's off by
 # default; it takes a while and makes the output long.
@@ -164,11 +175,16 @@ def clean_daily(raw):
               .unstack("side"))                       # columns: buy, sell
     daily["buy_price"] = side.get("buy")
     daily["sell_price"] = side.get("sell")
+    # trades on each side that day: instant-buys and instant-sells
+    side_vol = s["w"].sum(min_count=1).unstack("side")
+    daily["buy_volume"] = side_vol.get("buy")
+    daily["sell_volume"] = side_vol.get("sell")
+    daily[["buy_volume", "sell_volume"]] = daily[["buy_volume", "sell_volume"]].fillna(0)
 
     thin = daily["trade_volume"] < MIN_DAY_VOLUME
     print(f"trade item-days: {len(daily):,}  dropped as too thin "
           f"(<{MIN_DAY_VOLUME} trades seen): {thin.sum():,} ({thin.mean():.1%})")
-    keep = ["trade_price", "trade_volume", "buy_price", "sell_price"]
+    keep = ["trade_price", "trade_volume", "buy_price", "sell_price", "buy_volume", "sell_volume"]
     return daily.loc[~thin, keep].reset_index()
 
 
@@ -211,11 +227,16 @@ def overpay_table(raw, names):
 # ------------------------------------------------------------ trade tables
 def trade_columns(clean, guide_logp, id_dtype):
     """
-    day, id, gap, trade_mom_5d, and for every horizon h:
+    day, id, gap, trade_mom_5d, spread, trade volumes, and for every horizon h:
       trade_target_{h}d  log change of the mixed daily trade price, day d to d+h
-      roundtrip_{h}d     log return you could actually get: buy at the
-                         instant-buy price on day d+1, sell at the instant-sell
-                         price on day d+1+h, minus SELL_TAX
+      roundtrip_{h}d     log return you could actually get, scored
+                         conservatively: buy on day d+1 at the HIGHER of that
+                         day's instant-buy and instant-sell prices, sell on day
+                         d+1+h at the LOWER of the two, minus SELL_TAX. It needs
+                         instant-buys on the entry day (someone to buy from
+                         now) and instant-sells on the exit day (someone to
+                         sell to now). Taking the worse price each time means
+                         one-sided or inverted data can't create profit.
     """
     days = None
 
@@ -235,23 +256,33 @@ def trade_columns(clean, guide_logp, id_dtype):
     log_buy = wide_log("buy_price", fill=False).reindex(columns=logp.columns)
     log_sell = wide_log("sell_price", fill=False).reindex(columns=logp.columns)
 
-    # spread: log(instant-buy / instant-sell) today. It's a feature, so short
-    # gaps are filled like the other features (the round trip above isn't)
-    spread = (wide_log("buy_price").reindex(columns=logp.columns)
-              - wide_log("sell_price").reindex(columns=logp.columns))
-    # trades per day over the last VOLUME_DAYS days. Days with no trades count
-    # as 0; the 4 sampled hours are scaled up to a full day, as in the overpay table
-    vol = (clean.pivot(index="day", columns="id", values="trade_volume")
-                .reindex(index=days, columns=logp.columns).fillna(0))
-    trades_per_day = vol.rolling(VOLUME_DAYS, min_periods=1).mean() * 24 / len(HOURS)
+    # spread: log(instant-buy / instant-sell), only on days when BOTH sides
+    # traded (pairing one day's buy price with another day's sell price gave
+    # nonsense like -40% on fast-moving items), never below 0. The spread
+    # itself is then carried forward over short gaps, like the other features.
+    spread = (log_buy - log_sell).clip(lower=0).ffill(limit=MAX_FILL)
+
+    # trades per day over the last VOLUME_DAYS days, in total and per side.
+    # Days with no trades count as 0; sampled hours are scaled up to a full day.
+    def per_day(col):
+        v = (clean.pivot(index="day", columns="id", values=col)
+                  .reindex(index=days, columns=logp.columns).fillna(0))
+        return v.rolling(VOLUME_DAYS, min_periods=1).mean() * 24 / len(HOURS)
+
+    # conservative entry and exit prices (see the docstring)
+    entry = np.fmax(log_buy, log_sell).where(log_buy.notna())
+    exit_ = np.fmin(log_buy, log_sell).where(log_sell.notna())
+
     cols = {"trade_logp": logp, "trade_mom_5d": logp - logp.shift(5), "spread": spread,
-            "trades_per_day": trades_per_day}
+            "trades_per_day": per_day("trade_volume"),
+            "buys_per_day": per_day("buy_volume"), "sells_per_day": per_day("sell_volume"),
+            "log_buy": log_buy}              # that day's instant-buy price (for printouts)
     for h in sorted(set(GUIDE_HORIZONS) | set(TRADE_HORIZONS)):
         cols[f"trade_target_{h}d"] = logp.shift(-h) - logp
         # shift(-1): enter the day AFTER the prediction, so the entry price
         # isn't the same noisy number the features were calculated from
-        cols[f"roundtrip_{h}d"] = (log_sell.shift(-(1 + h)) + np.log(1 - SELL_TAX)
-                                   - log_buy.shift(-1))
+        cols[f"roundtrip_{h}d"] = (exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX)
+                                   - entry.shift(-1))
     out = None
     for name, t in cols.items():
         # melt turns a wide table back into rows: one per (day, id)
@@ -260,9 +291,10 @@ def trade_columns(clean, guide_logp, id_dtype):
         long["id"] = long["id"].astype(id_dtype)
         out = long if out is None else out.merge(long, on=["day", "id"], how="outer")
     out = out.merge(guide_logp, on=["day", "id"], how="left")
-    out["trades_per_day"] = out["trades_per_day"].fillna(0)
+    for c in ["trades_per_day", "buys_per_day", "sells_per_day"]:
+        out[c] = out[c].fillna(0)
     out["gap"] = out["trade_logp"] - out["log_price"]       # log(trade / guide)
-    return out.drop(columns=["trade_logp", "log_price"])
+    return out.drop(columns=["trade_logp", "log_price"])   # log_buy is kept
 
 
 def top_vs_all(test):
@@ -405,7 +437,7 @@ def main():
     # ---- part B: models trained on trade prices, tested on TEST_PERIODS periods
     print(f"\nPart B: models trained on trade prices, {TEST_PERIODS} test periods of "
           f"{TEST_DAYS} days; picks judged only for items with {MIN_TRADES_PER_DAY}+ "
-          f"trades/day over the previous {VOLUME_DAYS} days")
+          f"trades/day ({MIN_SIDE_TRADES}+ on each side) over the previous {VOLUME_DAYS} days")
     guide_fits = {}
     for h in TRADE_HORIZONS:
         ttarget, rtarget = f"trade_target_{h}d", f"roundtrip_{h}d"
@@ -426,7 +458,7 @@ def main():
             rt_train = rows[rows[rtarget].notna() & (rows["day"] + 1 + h < cut)]
             test = rows[(rows["day"] >= cut) & (rows["day"] < cut + TEST_DAYS)
                         & rows[rtarget].notna()]
-            liquid = test["trades_per_day"] >= MIN_TRADES_PER_DAY
+            liquid = is_liquid(test)
             p_from = pd.to_datetime(cut * DAY, unit="s")
             print(f"  {h}d period {period} (from {p_from:%Y-%m-%d}): "
                   f"train {train['day'].nunique()} days / {len(train):,} rows "

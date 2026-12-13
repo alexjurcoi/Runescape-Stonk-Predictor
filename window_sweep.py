@@ -9,7 +9,8 @@ If the rules are stable, they should all come out about the same.
 Every setting is tested on the SAME days (the last TEST_SPAN days that have a
 known round-trip result), with the same scoring as trade_check.py: top 10% of
 each price range each day, round trip = buy at instant-buy on d+1, sell at
-instant-sell on d+1+h, minus 2% tax, only items with 20+ trades/day.
+instant-sell on d+1+h (conservatively: the worse price each day), minus
+2% tax, only items with 20+ trades/day and 10+ on each side.
 
 Settings compared, for each horizon (1, 5, 10 days):
   training:   expanding  = every day since the trade data starts
@@ -33,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 from train import ROOT, fit, load
-from trade_check import (ALL_FILE, MIN_TRADES_PER_DAY, PRICE_BINS, PRICE_LABELS,
+from trade_check import (ALL_FILE, is_liquid, PRICE_BINS, PRICE_LABELS,
                          SPREAD_FEATURES, TOP_FRAC, MIN_TOP, TRADE_MIN_LEAF, DAY,
                          clean_daily, load_raw, rank_corr_by_day, trade_columns)
 
@@ -90,7 +91,7 @@ def run_setting(df, h, training_days, every):
             mask &= ends >= cut - training_days
         train = rows[mask]
         test = rows[(rows["day"] >= cut) & (rows["day"] < cut + every)
-                    & (rows["trades_per_day"] >= MIN_TRADES_PER_DAY)]
+                    & is_liquid(rows)]
         if test.empty:
             continue
         if train.empty:
