@@ -29,8 +29,18 @@ APPROVED_FILE = DATA / "approved_ranges.csv"
 MIN_PRICE = 100        # skip items under 100 gp: a 1 gp tick is 1%+ there, so returns are noise
 PASS_PROFIT, PASS_WIN = 0.0, 60.0      # a range passes: profit % > 0 and win % >= 60
 PASS_PICKS = 100                       # ... and the result rests on at least 100 picks
-MAX_GAIN = 1.0         # in profit/win %, a single trade counts as at most +100% (glitch guard)
+# a round trip only counts if enough of the item traded on its buy day and its sell day,
+# on the side you trade against (amount of items, that day alone). Without this, one
+# odd trade on a thin day can fake a huge gain (or loss).
+MIN_FILL_TRADES = 5
+BIG_GAIN = 1.0         # backtest.py reports picks that returned over +100%, to check them
 MIN_AGE_DAYS = 30      # skip items in their first 30 days: new items' prices are still settling
+# how much to buy: one buy limit (per 4 hours), but never more than this share of a
+# day's traded amount, since buying more than that would push the price up on you
+MAX_SHARE_OF_VOLUME = 0.10
+# a pick must be expected to make at least this much gold (picks.py), and the
+# "big winner" line in backtest.py --diagnose
+MIN_GP_PROFIT = 2_000_000
 
 # two ways to do the same round trip (the model is trained separately for each):
 #   instant  buy at once at the instant-buy price, sell at once at the instant-sell price:
@@ -106,6 +116,12 @@ def top_mask(frame, score="pred"):
     by = frame.groupby(["day", "bucket"], observed=True)[score]
     k = np.maximum(MIN_TOP, np.ceil(TOP_FRAC * by.transform("size")))
     return by.rank(ascending=False, method="first") <= k
+
+
+def position_size(frame, buy_limits):
+    """Items to buy per pick: one buy limit, at most MAX_SHARE_OF_VOLUME of a day's trades."""
+    limit = frame["id"].astype(str).map(buy_limits).astype("float64").fillna(np.inf)
+    return np.floor(np.minimum(limit, MAX_SHARE_OF_VOLUME * frame["trades_per_day"]))
 
 
 def tradable(frame):
@@ -211,14 +227,24 @@ def add_trade_columns(df, clean, horizons):
     }
     entry = np.fmax(lb, ls).where(lb.notna())
     exit_ = np.fmin(lb, ls).where(ls.notna())
+    bought = wide("buy_volume").reindex(columns=cols).fillna(0)     # instant-buys that day
+    sold = wide("sell_volume").reindex(columns=cols).fillna(0)      # instant-sells that day
     for h in horizons:
-        tables[target("instant", h)] = (exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX)
-                                        - entry.shift(-1))
+        # instant: buy at once on d+1 (against instant-buys), sell at once on d+1+h
+        # (against instant-sells)
+        rt = exit_.shift(-(1 + h)) + np.log(1 - SELL_TAX) - entry.shift(-1)
+        day_in, day_out = bought.shift(-1), sold.shift(-(1 + h))
+        tables[target("instant", h)] = rt.where((day_in >= MIN_FILL_TRADES)
+                                                & (day_out >= MIN_FILL_TRADES))
+        tables[target("instant", h) + "_in"], tables[target("instant", h) + "_out"] = day_in, day_out
         # patient: buy offer on d+1 at that day's highest hourly instant-sell price
-        # (needs instant-sells that day), sell offer on d+1+h at that day's lowest
-        # hourly instant-buy price (needs instant-buys that day)
-        tables[target("patient", h)] = (lb_min.shift(-(1 + h)) + np.log(1 - SELL_TAX)
-                                        - ls_max.shift(-1))
+        # (filled by that day's instant-sells), sell offer on d+1+h at that day's lowest
+        # hourly instant-buy price (filled by that day's instant-buys)
+        rt = lb_min.shift(-(1 + h)) + np.log(1 - SELL_TAX) - ls_max.shift(-1)
+        day_in, day_out = sold.shift(-1), bought.shift(-(1 + h))
+        tables[target("patient", h)] = rt.where((day_in >= MIN_FILL_TRADES)
+                                                & (day_out >= MIN_FILL_TRADES))
+        tables[target("patient", h) + "_in"], tables[target("patient", h) + "_out"] = day_in, day_out
 
     # look each row's value up by position (row = its day, column = its item)
     rows = (df["day"] - days.start).to_numpy()

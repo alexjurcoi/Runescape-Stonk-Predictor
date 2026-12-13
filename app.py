@@ -197,7 +197,9 @@ def records(df):
 
 
 names = data.item_names()
-ID_TYPE = type(next(iter(names))) if names else str     # chart dropdown values use this type
+# chart dropdown values are the item ids from data.item_names() (a Series or dict): use
+# their type when an id comes from a picks/flips CSV
+ID_TYPE = int if pd.api.types.is_integer_dtype(pd.Index(list(names.keys()))) else str
 
 app.layout = html.Div(className="page", children=[
     html.H1("RS3 Grand Exchange movers"),

@@ -16,8 +16,9 @@ One model, three holding periods, two numbers each:
                  after it, are left out: that change made many guide prices jump
                  at once, which would look like profit you couldn't really have made.
 
-Glitch guards: items under 100 gp or in their first 30 days are skipped, and in
-profit % / win % a single trade counts as at most +100%.
+Glitch guards: items under 100 gp or in their first 30 days are skipped, and a
+10-day round trip only counts if at least MIN_FILL_TRADES of the item traded on
+its buy day and its sell day (on the side you trade against).
 
   Profit %   the average return of the model's picks (best 10% of each price
              range each day) per trade, after all costs. Positive = gold made.
@@ -31,14 +32,16 @@ data/backtest_picks.parquet.
 Run:  python backtest.py          10-day tests only (all that picks.py uses)
       python backtest.py --long   also the 90/180-day tests (needs
                                   data/dataset_long.parquet, from update.py --long)
+      python backtest.py --diagnose   also: with hindsight, the items that really made
+                                  2m+ in 10 days, and which step of picks.py removed them
 """
 import sys
 
 import numpy as np
 import pandas as pd
 
-from core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, MAX_GAIN,
-                  MIN_AGE_DAYS, MIN_PRICE, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
+from core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, BIG_GAIN, MIN_FILL_TRADES,
+                  MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
                   SELL_TAX, STRATEGIES, TRADE_FEATURES, add_trade_columns, as_date,
                   clean_trades, fit, item_info, item_spreads, load_dataset, rank_corr_by_day,
                   target, to_day, top_mask, tradable)
@@ -54,19 +57,21 @@ GE_SETTLE_DAYS = 60        # long holds starting this soon after the change are 
 DETAILS_FILE = DATA / "backtest_details.csv"
 PICKS_FILE = DATA / "backtest_picks.parquet"   # every backtest pick, for checking
 PICKS_LOG = []
+ALL_TESTED = {}            # strategy -> every 10-day test row with its prediction (for --diagnose)
+DIAG_FILE = DATA / "diagnose_winners.csv"
+DIAG_TOP_N = 20            # the "rank by expected gold" check keeps this many per day
 
 
 def summarize(t, label, unit, block_days):
     """Profit %, win %, and details per price range, from predictions `t` (pred, ret)."""
     t = t.copy()
-    t["ret_raw"] = t["ret"]
-    t["ret"] = t["ret"].clip(upper=MAX_GAIN)          # glitch guard for profit % and win %
     # a pick = in the top 10% of its price range that day AND expected to make money
     t["top"] = top_mask(t) & (t["pred"] > 0)
     t["block"] = (t["day"] - t["day"].min()) // block_days
     picks = t[t["top"]]
-    PICKS_LOG.append(picks[["day", "id", "bucket", "price", "pred", "ret_raw"]]
-                     .rename(columns={"ret_raw": "ret"}).assign(horizon=label))
+    keep = [c for c in ["day", "id", "bucket", "price", "pred", "ret", "trades_in", "trades_out"]
+            if c in picks]
+    PICKS_LOG.append(picks[keep].assign(horizon=label))
     rows = []
     for b in PRICE_LABELS:
         p, a = picks[picks["bucket"] == b], t[t["bucket"] == b]
@@ -102,13 +107,16 @@ def short_test():
             # a round trip from day d ends on d+1+h; train only on ones finished before cut
             train = rows[rows["day"] + 1 + SHORT_H < cut]
             test = rows[(rows["day"] >= cut) & (rows["day"] < cut + RETRAIN_EVERY)]
-            test = test[tradable(test)]
             if train.empty or test.empty:
                 continue
             model = fit(train, tgt, TRADE_FEATURES, min_samples_leaf=200)
+            # predict every row (tradable or not) so --diagnose can see what the filters removed
             out.append(test.assign(pred=model.predict(test[TRADE_FEATURES]),
-                                   ret=np.expm1(test[tgt])))
-        t = pd.concat(out)
+                                   ret=np.expm1(test[tgt]), tradable=tradable(test),
+                                   trades_in=test[tgt + "_in"], trades_out=test[tgt + "_out"]))
+        t_all = pd.concat(out)
+        ALL_TESTED[strategy] = t_all
+        t = t_all[t_all["tradable"]]
         results.append(summarize(t, f"{SHORT_H}d {strategy}", "weeks", block_days=7))
     return pd.concat(results), clean
 
@@ -159,6 +167,112 @@ def long_test(clean_all):
     return pd.concat(results)
 
 
+
+# ------------------------------------------------------ --diagnose: the missed big winners
+def diagnose(strategy, t_all, approved):
+    """
+    With hindsight: which items really made MIN_GP_PROFIT+ over a 10-day hold (sized
+    the way picks.py sizes them), and which step of picks.py would have removed each.
+    """
+    info = item_info()
+    t = t_all.copy()
+    t["qty"] = position_size(t, info["buy_limit"])
+    invest = t["qty"] * t["price"]
+    t["actual_gp"] = invest * t["ret"]
+    t["expected_gp"] = invest * np.expm1(t["pred"])
+
+    # picks.py's steps, in order; a row's "stage" is the first step it fails
+    trad = t[t["tradable"]]
+    top = pd.Series(False, index=t.index)
+    top[trad.index] = top_mask(trad)
+    steps = [
+        ("too few trades (either side)", ~is_liquid(t)),
+        (f"under {MIN_PRICE} gp", t["price"] < MIN_PRICE),
+        (f"new item (<{MIN_AGE_DAYS} days)", t["age_days"] < MIN_AGE_DAYS),
+        ("price range not approved", ~t["bucket"].isin(approved)),
+        ("not in the model's top 10%", ~top),
+        ("model predicted a loss", t["pred"] <= 0),
+        (f"expected gp under {MIN_GP_PROFIT / 1e6:g}m", t["expected_gp"] < MIN_GP_PROFIT),
+    ]
+    t["stage"] = "PICKED"
+    for label, fails in reversed(steps):          # reversed, so the FIRST failing step wins
+        t.loc[fails, "stage"] = label
+
+    win = t[t["actual_gp"] >= MIN_GP_PROFIT]
+    days = t["day"].nunique()
+    print(f"\n{strategy}: real {MIN_GP_PROFIT / 1e6:g}m+ winners over {days} test days: "
+          f"{len(win):,} item-days, {win['id'].nunique():,} different items "
+          f"(about {len(win) / days:.0f} per day)")
+    if win.empty:
+        return
+    order = [label for label, _ in steps] + ["PICKED"]
+    lost = win["stage"].value_counts().reindex(order).fillna(0).astype(int)
+    print("  where they were lost (first step that removed them):")
+    for label, n in lost.items():
+        print(f"    {label:<32} {n:>6,}  {n / len(win):>4.0%}")
+
+    # did the model see them coming? where it ranked them among the same day's tradable
+    # items in their price range (0% = top of the list, 50% = no better than random)
+    trad = t[t["tradable"]].copy()
+    trad["rank_pct"] = trad.groupby(["day", "bucket"])["pred"].rank(ascending=False, pct=True)
+    w = trad[trad["actual_gp"] >= MIN_GP_PROFIT]
+    if len(w):
+        print(f"  the model's ranking of the tradable winners: middle of the pack = "
+              f"{w['rank_pct'].median():.0%} from the top (random would be 50%); "
+              f"{top[w.index].mean():.0%} made its top-10% list")
+
+    # alternative: each day, the DIAG_TOP_N tradable, approved items with the most expected gold
+    cand = trad[trad["bucket"].isin(approved) & (trad["pred"] > 0)]
+    alt = cand.sort_values("expected_gp", ascending=False).groupby("day").head(DIAG_TOP_N)
+    now = t[t["stage"] == "PICKED"]
+    for label, p in [("current rules", now), (f"top {DIAG_TOP_N} by expected gold", alt)]:
+        if p.empty:
+            print(f"  {label:<26} no picks")
+            continue
+        print(f"  {label:<26} {len(p) / days:5.1f} picks/day   actual gold per pick "
+              f"{p['actual_gp'].mean():>12,.0f}   per day {p['actual_gp'].sum() / days:>13,.0f}   "
+              f"{(p['actual_gp'] >= MIN_GP_PROFIT).mean():.0%} were {MIN_GP_PROFIT / 1e6:g}m+ winners")
+
+    by_range = win.groupby("bucket", observed=True).size().reindex(PRICE_LABELS).dropna()
+    print("  winners by price range: " + ", ".join(f"{b} {int(n):,}" for b, n in by_range.items()))
+    win.assign(strategy=strategy, name=win["id"].astype(str).map(info["name"]),
+               date=win["day"].map(as_date)).sort_values("actual_gp", ascending=False)[
+        ["strategy", "date", "id", "name", "bucket", "price", "qty", "actual_gp",
+         "expected_gp", "stage"]].to_csv(DIAG_FILE, mode="a" if strategy != STRATEGIES[0] else "w",
+                                          header=strategy == STRATEGIES[0], index=False)
+
+
+def big_gains(picks):
+    """The 10-day picks that returned over BIG_GAIN: real moves or odd trades?"""
+    short = picks[picks["horizon"].str.startswith(f"{SHORT_H}d ")]
+    big = short[short["ret"] > BIG_GAIN]
+    print(f"\n=== 10-day picks that returned over +{BIG_GAIN:.0%}: {len(big)} of {len(short):,} ===")
+    if big.empty:
+        return
+    names = item_info()["name"]
+    for h, b in big.groupby("horizon", sort=False):
+        rest = short[(short["horizon"] == h) & (short["ret"] <= BIG_GAIN)]
+        print(f"\n{h}: {len(b)} picks, {b['id'].nunique()} different items. Amount traded on their "
+              f"buy / sell day: median {b['trades_in'].median():,.0f} / {b['trades_out'].median():,.0f} "
+              f"(other picks: {rest['trades_in'].median():,.0f} / {rest['trades_out'].median():,.0f})")
+        print("  by price range: " + ", ".join(
+            f"{k} {n}" for k, n in b["bucket"].value_counts().reindex(PRICE_LABELS).fillna(0)
+            .astype(int).items() if n > 0))
+        print(f"  profit % of all {h} picks with them {short.loc[short['horizon'] == h, 'ret'].mean():+.1%}, "
+              f"without them {rest['ret'].mean():+.1%}")
+        top = b.nlargest(10, "ret")
+        show = pd.DataFrame({
+            "bought": top["day"].map(as_date),
+            "item": [names.get(str(i), i) for i in top["id"]],
+            "range": top["bucket"],
+            "price": top["price"].round(0).astype("int64").map("{:,}".format),
+            "return %": (top["ret"] * 100).round(0).astype("int64").map("{:,}".format),
+            "traded buy day": top["trades_in"].astype("int64"),
+            "traded sell day": top["trades_out"].astype("int64"),
+        })
+        print(show.to_string(index=False))
+
+
 def main():
     short, clean = short_test()
     long_ = long_test(clean) if "--long" in sys.argv else pd.DataFrame()
@@ -194,11 +308,21 @@ def main():
         b = ok.loc[ok["strategy"] == strategy, "bucket"]
         print(f"  {strategy:<8} {', '.join(b) or 'none'}")
 
-    # glitch check: one line, only if something looked off
-    capped = (picks["ret"] > MAX_GAIN).sum()
-    if capped:
-        print(f"\nnote: {capped} picks returned over +{MAX_GAIN:.0%} and were capped "
-              f"(possible glitches); see {PICKS_FILE.name}")
+    if "--diagnose" in sys.argv:
+        print(f"\n=== diagnose: real {MIN_GP_PROFIT / 1e6:g}m+ winners (10-day hold, "
+              f"sized like picks.py), and what happened to them ===")
+        for strategy in STRATEGIES:
+            diagnose(strategy, ALL_TESTED[strategy],
+                     ok.loc[ok["strategy"] == strategy, "bucket"].tolist())
+        print(f"\n(every winner, with the step that removed it: {DIAG_FILE.name})")
+        big_gains(picks)
+
+    # big gains are kept in full; this line just says how many there were
+    big = picks[picks["ret"] > BIG_GAIN]
+    if len(big):
+        print(f"\n{len(big)} picks returned over +{BIG_GAIN:.0%} (kept, all with {MIN_FILL_TRADES}+ "
+              f"traded on their buy and sell days)" + ("" if "--diagnose" in sys.argv
+                                                       else "; details: backtest.py --diagnose"))
 
 
 if __name__ == "__main__":
