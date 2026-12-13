@@ -4,7 +4,7 @@ picks.py - today's picks, and how past picks actually did.
 Each run (once a day, after update.py):
   1. Models: one per way of trading (instant, patient: see core.py), trained on
      every finished 10-day round trip so far (real trade prices), saved in
-     models/ and retrained every 7 days.
+     models/ and retrained daily.
   2. Today's picks: in each price range the backtest approved, using the way of
      trading that did best there, the best 10% of items you could really trade
      (the same filters as backtest.py). Saved to
@@ -33,7 +33,7 @@ from core import (APPROVED_FILE, DATA, DATASET_ALL, PRICE_LABELS, ROOT, STRATEGI
                   load_dataset, target, to_day, top_mask, tradable)
 
 H = 10
-RETRAIN_EVERY = 7
+RETRAIN_EVERY = 1          # days; the daily run keeps the models fresh
 # how much to buy: one buy limit (per 4 hours), but never more than this share of a
 # day's traded amount, since buying more than that would push the price up on you
 MAX_SHARE_OF_VOLUME = 0.10
@@ -61,6 +61,7 @@ COLUMN_NOTES = """\
 # expected_gp_profit gp_to_invest x predicted_%
 """
 PICKS_DIR = DATA / "picks"
+SCORE_FILE = DATA / "picks_score.csv"     # how REAL past picks did, for the dashboard
 
 
 def get_model(df, strategy, as_of=None, force=False):
@@ -192,6 +193,8 @@ def score(df):
         m = picks["strategy"] == s
         picks.loc[m, "ret"] = np.expm1(picks.loc[m, c])
     done = picks.dropna(subset=["ret"])
+    pd.DataFrame(columns=["range", "picks", "profit %", "win %", "weeks"]).to_csv(
+        SCORE_FILE, index=False)                # reset; filled below once real picks are scored
     print(f"\npicks scored: {len(done):,}   still within their {H} days "
           f"(or no trade on entry/exit day): {len(picks) - len(done):,}")
     for simulated, d in done.groupby("simulated"):
@@ -204,6 +207,8 @@ def score(df):
             weekly = x.groupby("week")["ret"].mean()
             rows.append({"range": b, "picks": len(x), "profit %": round(x["ret"].mean() * 100, 1),
                          "win %": round((weekly > 0).mean() * 100), "weeks": len(weekly)})
+        if not simulated:
+            pd.DataFrame(rows).to_csv(SCORE_FILE, index=False)
         label = "SIMULATED (testing only)" if simulated else "REAL picks"
         print(f"\n{label}: profit % per pick after all costs, win % = share of weeks positive")
         print(pd.DataFrame(rows).to_string(index=False))

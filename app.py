@@ -2,8 +2,16 @@
 app.py - RS3 Grand Exchange dashboard (Dash).
 
 Run:   python app.py      then open http://127.0.0.1:8050 in a browser.
-Reads the Parquet files written by collect.py (through data.py); never calls the API.
+Tabs:
+  Movers  reads the Parquet files written by collect.py (through data.py)
+  Picks   today's picks from picks.py, the backtest's approved ranges, past picks' score
+  Flips   the newest flips.py table; "Refresh flips" runs flips.py (the only API call)
+The price-history chart sits under the tabs: click an item in any table to see it.
 """
+
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -21,6 +29,15 @@ PCT = Format(precision=1, scheme=Scheme.fixed, sign=Sign.positive)   # +12.3
 
 app = Dash(__name__, title="RS3 Stonks")
 
+ROOT = Path(__file__).resolve().parent
+PICKS_DIR = ROOT / "data" / "picks"
+FLIPS_DIR = ROOT / "data" / "flips"
+APPROVED_FILE = ROOT / "data" / "approved_ranges.csv"
+SCORE_FILE = ROOT / "data" / "picks_score.csv"
+DAILY_LOG = ROOT / "logs" / "daily.log"
+TAB_STYLE = {"backgroundColor": "#161b22", "color": "#8b949e", "border": "none", "padding": "8px 16px"}
+TAB_SELECTED = {**TAB_STYLE, "color": "#e6edf3", "borderBottom": "2px solid #1f6feb"}
+
 
 # ---------------------------------------------------------------- layout pieces
 def control(label, component):
@@ -28,9 +45,10 @@ def control(label, component):
     return html.Div([html.Label(label), component], className="control")
 
 
-def dark_table(table_id, columns, pct_columns, left_columns, sortable=True):
+def dark_table(table_id, columns, pct_columns, left_columns, sortable=True, **extra):
     """A DataTable with the dashboard's dark styling; callbacks fill in the rows."""
     return dash_table.DataTable(
+        **extra,
         id=table_id,
         columns=columns,
         sort_action="native" if sortable else "none",
@@ -86,31 +104,146 @@ def short_gp(x):
     return f"{x:,.0f}"
 
 
+def picks_table():
+    """Today's picks (newest file from picks.py)."""
+    return dark_table("picks-table", columns=[
+        {"name": "Way", "id": "strategy"},
+        {"name": "Range", "id": "bucket"},
+        {"name": "Item", "id": "name"},
+        {"name": "Guide price", "id": "guide_price", "type": "numeric", "format": GP},
+        {"name": "Spread %", "id": "spread_pct", "type": "numeric", "format": PCT},
+        {"name": "Traded/day", "id": "traded_per_day", "type": "numeric", "format": GP},
+        {"name": "Buy limit", "id": "buy_limit", "type": "numeric", "format": GP},
+        {"name": "Qty", "id": "qty", "type": "numeric", "format": GP},
+        {"name": "GP to invest", "id": "gp_to_invest", "type": "numeric", "format": GP},
+        {"name": "Predicted %", "id": "predicted_pct", "type": "numeric", "format": PCT},
+        {"name": "Expected profit", "id": "expected_gp_profit", "type": "numeric", "format": GP},
+    ], pct_columns=["predicted_pct"], left_columns=["strategy", "bucket", "name"], page_size=25)
+
+
+def approved_table():
+    """The ranges (and way of trading) the backtest approved for picks.py."""
+    return dark_table("approved-table", columns=[
+        {"name": "Range", "id": "bucket"},
+        {"name": "Way", "id": "strategy"},
+        {"name": "Profit %", "id": "profit_pct", "type": "numeric", "format": PCT},
+        {"name": "Win %", "id": "win_pct", "type": "numeric", "format": Format(precision=0, scheme=Scheme.fixed)},
+        {"name": "Picks", "id": "picks", "type": "numeric", "format": GP},
+        {"name": "Skill", "id": "rank_corr", "type": "numeric", "format": Format(precision=2, scheme=Scheme.fixed)},
+    ], pct_columns=["profit_pct"], left_columns=["bucket", "strategy"], sortable=False)
+
+
+def score_table():
+    """How real past picks did, once their 10 days were up (saved by picks.py)."""
+    return dark_table("score-table", columns=[
+        {"name": "Range", "id": "range"},
+        {"name": "Picks", "id": "picks", "type": "numeric", "format": GP},
+        {"name": "Profit %", "id": "profit_pct", "type": "numeric", "format": PCT},
+        {"name": "Win %", "id": "win_pct", "type": "numeric", "format": Format(precision=0, scheme=Scheme.fixed)},
+        {"name": "Weeks", "id": "weeks", "type": "numeric"},
+    ], pct_columns=["profit_pct"], left_columns=["range"], sortable=False)
+
+
+def flips_table():
+    """The newest flips.py table."""
+    return dark_table("flips-table", columns=[
+        {"name": "Item", "id": "name"},
+        {"name": "Instabuy", "id": "instabuy", "type": "numeric", "format": GP},
+        {"name": "Instasell", "id": "instasell", "type": "numeric", "format": GP},
+        {"name": "Margin", "id": "margin", "type": "numeric", "format": GP},
+        {"name": "Tax", "id": "tax", "type": "numeric", "format": GP},
+        {"name": "Profit", "id": "profit", "type": "numeric", "format": GP},
+        {"name": "ROI %", "id": "roi_pct", "type": "numeric", "format": PCT},
+        {"name": "Buys", "id": "buys", "type": "numeric", "format": GP},
+        {"name": "Sells", "id": "sells", "type": "numeric", "format": GP},
+        {"name": "Limit", "id": "buy_limit", "type": "numeric", "format": GP},
+        {"name": "Qty", "id": "qty", "type": "numeric", "format": GP},
+        {"name": "Potential profit", "id": "potential_profit", "type": "numeric", "format": GP},
+        {"name": "Last trade (h ago)", "id": "last_trade_h_ago", "type": "numeric",
+         "format": Format(precision=1, scheme=Scheme.fixed)},
+    ], pct_columns=["profit", "roi_pct", "potential_profit"], left_columns=["name"], page_size=25)
+
+
+def read_notes_csv(path):
+    """A picks/flips file, skipping the '#' column notes at the top."""
+    with open(path) as f:
+        notes = sum(1 for line in f if line.startswith("#"))
+    df = pd.read_csv(path, skiprows=notes)
+    # '%' in column ids doesn't sit well with table filters: spread_% -> spread_pct
+    return df.rename(columns=lambda c: c.replace("_%", "_pct").replace(" %", "_pct"))
+
+
+def newest(folder, pattern):
+    files = [f for f in folder.glob(pattern) if "SIMULATED" not in f.name]
+    return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
+def last_daily_run():
+    """'Dec 13 07:41: all done' from logs/daily.log, or '' if it hasn't run."""
+    if not DAILY_LOG.exists():
+        return ""
+    lines = [l.rstrip() for l in DAILY_LOG.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    starts = [i for i, l in enumerate(lines) if l.startswith("#####")]
+    if not starts:
+        return ""
+    when = lines[starts[-1]].split()[1:3]
+    result = lines[-1] if lines[-1].startswith(("all done", "step ")) else "still running"
+    return f"Last daily run: {' '.join(when)} ({result})"
+
+
+def records(df):
+    """DataFrame -> table rows; NaN becomes empty."""
+    return df.astype(object).where(df.notna(), None).to_dict("records")
+
+
 names = data.item_names()
+ID_TYPE = type(next(iter(names))) if names else str     # chart dropdown values use this type
 
 app.layout = html.Div(className="page", children=[
     html.H1("RS3 Grand Exchange movers"),
     html.Div(id="status", className="status"),
 
-    html.Div(className="controls", children=[
-        control("Horizon (top 10 tables)", dcc.RadioItems(id="horizon", options=list(HORIZONS),
-                                                         value="7d", inline=True, className="horizon")),
-        control("Min price (gp)", dcc.Input(id="min-price", type="number", value=500_000,
-                                            step=50_000, min=0, debounce=True)),
-        control(f"Min volume (per {data.WINDOW_HOURS}h)",
-                dcc.Input(id="min-volume", type="number", value=20, min=0, debounce=True)),
-        control("Show top", dcc.Input(id="top-n", type="number", value=10,
-                                      min=1, max=50, debounce=True)),
-    ]),
+    dcc.Tabs(id="tabs", value="movers", children=[
+        dcc.Tab(label="Movers", value="movers", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(className="controls", children=[
+                control("Horizon (top 10 tables)", dcc.RadioItems(id="horizon", options=list(HORIZONS),
+                                                                 value="7d", inline=True, className="horizon")),
+                control("Min price (gp)", dcc.Input(id="min-price", type="number", value=500_000,
+                                                    step=50_000, min=0, debounce=True)),
+                control(f"Min volume (per {data.WINDOW_HOURS}h)",
+                        dcc.Input(id="min-volume", type="number", value=20, min=0, debounce=True)),
+                control("Show top", dcc.Input(id="top-n", type="number", value=10,
+                                              min=1, max=50, debounce=True)),
+            ]),
 
-    html.Div(className="tables", children=[
-        html.Div([html.H2(id="gainers-title"), movers_table("gainers")], className="card"),
-        html.Div([html.H2(id="losers-title"), movers_table("losers")], className="card"),
-    ]),
+            html.Div(className="tables", children=[
+                html.Div([html.H2(id="gainers-title"), movers_table("gainers")], className="card"),
+                html.Div([html.H2(id="losers-title"), movers_table("losers")], className="card"),
+            ]),
 
-    html.Div(className="card summary", children=[
-        html.H2("Biggest movers by horizon"),
-        summary_table(),
+            html.Div(className="card summary", children=[
+                html.H2("Biggest movers by horizon"),
+                summary_table(),
+            ]),
+        ]),
+
+        dcc.Tab(label="Picks", value="picks", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(id="picks-status", className="status"),
+            html.Div(className="card", children=[html.H2(id="picks-title"), picks_table()]),
+            html.Div(className="tables", children=[
+                html.Div([html.H2("Approved by the backtest (10-day)"), approved_table()], className="card"),
+                html.Div([html.H2("How past picks did (real, after all costs)"), score_table()],
+                         className="card"),
+            ]),
+        ]),
+
+        dcc.Tab(label="Flips", value="flips", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(className="controls", children=[
+                html.Button("Refresh flips", id="flips-refresh", n_clicks=0),
+                html.Div(id="flips-status", className="status"),
+            ]),
+            dcc.Loading(html.Div(className="card", children=[html.H2(id="flips-title"), flips_table()])),
+        ]),
     ]),
 
     html.Div(className="card", children=[
@@ -190,20 +323,87 @@ def update_movers(horizon, min_price, min_volume, top_n, _):
 
 
 @app.callback(
+    Output("picks-table", "data"),
+    Output("picks-title", "children"),
+    Output("approved-table", "data"),
+    Output("score-table", "data"),
+    Output("picks-status", "children"),
+    Input("refresh", "n_intervals"),
+)
+def update_picks(_):
+    status = last_daily_run()
+    path = newest(PICKS_DIR, "picks_*.csv")
+    if path is None:
+        picks, title = [], "No picks yet: run picks.py (or wait for the daily task)"
+    else:
+        df = read_notes_csv(path)
+        if df.empty:
+            picks, title = [], f"Picks for {path.stem[6:]}: none passed the filters today"
+        else:
+            picks = records(df)
+            r = df.iloc[0]
+            title = (f"Picks for {r['date']}: buy on {r['buy_on']}, sell on {r['sell_on']} "
+                     f"· {len(df)} picks · invest {df['gp_to_invest'].sum():,.0f} gp, "
+                     f"expected profit {df['expected_gp_profit'].sum():,.0f} gp")
+    approved = (records(pd.read_csv(APPROVED_FILE).rename(columns=lambda c: c.replace("_%", "_pct")))
+                if APPROVED_FILE.exists() else [])
+    score = (records(pd.read_csv(SCORE_FILE).rename(columns=lambda c: c.replace(" %", "_pct")))
+             if SCORE_FILE.exists() else [])
+    if not score:
+        status += " · no past picks scored yet (each needs its 10 days)"
+    return picks, title, approved, score, status
+
+
+@app.callback(
+    Output("flips-table", "data"),
+    Output("flips-title", "children"),
+    Output("flips-status", "children"),
+    Input("flips-refresh", "n_clicks"),
+    Input("refresh", "n_intervals"),
+)
+def update_flips(n_clicks, _):
+    note = ""
+    if ctx.triggered_id == "flips-refresh":
+        # runs flips.py: about 25 s the first time, a few seconds after (it caches hours)
+        run = subprocess.run([sys.executable, str(ROOT / "flips.py")], cwd=ROOT,
+                             capture_output=True, text=True, timeout=600)
+        note = ("updated" if run.returncode == 0
+                else "flips.py failed: " + (run.stderr or run.stdout).strip().splitlines()[-1])
+    path = newest(FLIPS_DIR, "flips_*.csv")
+    if path is None:
+        return [], "No flips yet: press Refresh flips", note
+    df = read_notes_csv(path)
+    # the file name holds the UTC time flips.py ran: flips_2026-12-13_1600.csv
+    when = (pd.to_datetime(path.stem[6:], format="%Y-%m-%d_%H%M")
+            .tz_localize("UTC").tz_convert(data.TIMEZONE))
+    title = (f"{len(df)} flips with a profit after tax, from the 24 hours before "
+             f"{when:%b %d, %I:%M %p} · best case: assumes both offers fill")
+    return records(df), title, note
+
+
+@app.callback(
     Output("item", "value"),
     Input("gainers", "active_cell"),
     Input("losers", "active_cell"),
     Input("summary", "active_cell"),
+    Input("picks-table", "active_cell"),
+    Input("flips-table", "active_cell"),
     State("summary", "data"),
 )
-def pick_item(gainer_cell, loser_cell, summary_cell, summary_rows):
+def pick_item(gainer_cell, loser_cell, summary_cell, picks_cell, flips_cell, summary_rows):
     """Clicking an item in any table selects it for the chart."""
     if ctx.triggered_id == "summary" and summary_cell:
         row = summary_rows[summary_cell["row"]]
         side = "loser" if summary_cell["column_id"].startswith("loser") else "gainer"
         return row.get(f"{side}_id", no_update)
-    cell = gainer_cell if ctx.triggered_id == "gainers" else loser_cell
-    return cell["row_id"] if cell else no_update
+    cell = {"gainers": gainer_cell, "losers": loser_cell,
+            "picks-table": picks_cell, "flips-table": flips_cell}.get(ctx.triggered_id)
+    if not cell or cell.get("row_id") is None:
+        return no_update
+    try:
+        return ID_TYPE(cell["row_id"])         # picks/flips ids come from CSVs as numbers
+    except (TypeError, ValueError):
+        return cell["row_id"]
 
 
 @app.callback(

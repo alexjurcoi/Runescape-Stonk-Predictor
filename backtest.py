@@ -24,13 +24,16 @@ profit % / win % a single trade counts as at most +100%.
   Win %      the share of weeks (10-day) or months (90/180-day) in which the
              picks made money on average.
 
-Details (correlations, market returns, items per day, per year) are saved to
-data/backtest_details.csv.
+Prints only the results and the approved ranges. Everything else (market
+returns, items per day, every pick) is saved to data/backtest_details.csv and
+data/backtest_picks.parquet.
 
-Run:  python backtest.py
-Needs data/dataset_all.parquet (update.py) and, for 90/180 days,
-data/dataset_long.parquet (update.py --long).
+Run:  python backtest.py          10-day tests only (all that picks.py uses)
+      python backtest.py --long   also the 90/180-day tests (needs
+                                  data/dataset_long.parquet, from update.py --long)
 """
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -106,7 +109,6 @@ def short_test():
             out.append(test.assign(pred=model.predict(test[TRADE_FEATURES]),
                                    ret=np.expm1(test[tgt])))
         t = pd.concat(out)
-        print(f"10-day {strategy} test: {as_date(first)} to {as_date(last)}, real trade prices")
         results.append(summarize(t, f"{SHORT_H}d {strategy}", "weeks", block_days=7))
     return pd.concat(results), clean
 
@@ -153,54 +155,31 @@ def long_test(clean_all):
             out.append(test.assign(pred=model.predict(test[GUIDE_FEATURES]),
                                    ret=np.expm1(test["net"])))
         t = pd.concat(out)
-        print(f"{h}-day test: {as_date(t['day'].min())} to {as_date(t['day'].max())}, "
-              f"guide prices (holds near the July 2026 GE change left out)")
         results.append(summarize(t, f"{h}d", "months", block_days=30))
     return pd.concat(results)
 
 
 def main():
     short, clean = short_test()
-    long_ = long_test(clean)
+    long_ = long_test(clean) if "--long" in sys.argv else pd.DataFrame()
     res = pd.concat([short, long_], ignore_index=True)
     res.to_csv(DETAILS_FILE, index=False)
-
-    print("\nProfit %  = average return per pick after all costs (positive = gold made);")
-    print(f"            a single trade counts as at most +{MAX_GAIN:.0%}")
-    print("Win %     = share of weeks (10d) or months (90d/180d) whose picks made money")
-    print("weeks / months = how many the win % is based on; picks = how many trades in total")
-    print("Skill     = Spearman rank correlation between predicted and actual return, per day,")
-    print("            averaged. 0 = random, 1 = perfect order, below 0 = backwards.")
-    print("            For markets, a steady 0.05-0.10 is already useful.")
-    for h in dict.fromkeys(res["horizon"]):
-        r = res[res["horizon"] == h].set_index("bucket")
-        unit = r["unit"].iloc[0]
-        show = pd.DataFrame({
-            "profit %": r["profit_%"].round(1),
-            "win %": r["win_%"].round(0).astype(int),
-            unit: r["periods"],
-            "picks": r["picks"],
-            "skill": r["rank_corr"].round(2),
-        })
-        print(f"\n--- {h} hold ---")
-        print(show.to_string())
-
-    # the 5 biggest single wins per horizon: a check for bad data driving the average
     picks = pd.concat(PICKS_LOG, ignore_index=True)
     picks.to_parquet(PICKS_FILE, index=False)
-    names = item_info()["name"]
-    print("\nBiggest single wins per hold, before the +100% cap (check these for glitches)")
-    for h, p in picks.groupby("horizon", sort=False):
-        top = p.nlargest(5, "ret")
-        show = pd.DataFrame({
-            "bought": top["day"].map(as_date),
-            "item": [names.get(str(i), i) for i in top["id"]],
-            "range": top["bucket"],
-            "price at signal": top["price"].round(0).astype("int64").map("{:,}".format),
-            "return %": (top["ret"] * 100).round(0).astype("int64").map("{:,}".format),
-        })
-        print(f"\n--- {h} hold ---")
-        print(show.to_string(index=False))
+
+    print("\nprofit % = average return per pick after all costs   win % = share of weeks "
+          "(months for 90d/180d) in profit")
+    print("skill    = how well the model ranks items (0 = random, 1 = perfect; 0.05+ is useful)")
+    for h in dict.fromkeys(res["horizon"]):
+        r = res[res["horizon"] == h].set_index("bucket")
+        show = pd.DataFrame({"profit %": r["profit_%"].round(1),
+                             "win %": r["win_%"].round(0).astype(int),
+                             r["unit"].iloc[0]: r["periods"],
+                             "picks": r["picks"],
+                             "skill": r["rank_corr"].round(2)})
+        show.index.name = None
+        print(f"\n{h}")
+        print(show.to_string())
 
     # which ranges (and which way of trading) picks.py may use: the 10-day results
     short_res = res[res["horizon"].str.startswith(f"{SHORT_H}d ")].copy()
@@ -209,12 +188,17 @@ def main():
                    & (short_res["picks"] >= PASS_PICKS)]
     ok[["strategy", "bucket", "profit_%", "win_%", "picks", "rank_corr"]].to_csv(
         APPROVED_FILE, index=False)
-    print(f"\napproved for picks.py (10d profit % > {PASS_PROFIT:g}, win % >= {PASS_WIN:g}, "
+    print(f"\napproved for picks.py (profit % > {PASS_PROFIT:g}, win % >= {PASS_WIN:g}, "
           f"{PASS_PICKS}+ picks):")
     for strategy in STRATEGIES:
         b = ok.loc[ok["strategy"] == strategy, "bucket"]
         print(f"  {strategy:<8} {', '.join(b) or 'none'}")
-    print(f"(details in {DETAILS_FILE.name}, every pick in {PICKS_FILE.name})")
+
+    # glitch check: one line, only if something looked off
+    capped = (picks["ret"] > MAX_GAIN).sum()
+    if capped:
+        print(f"\nnote: {capped} picks returned over +{MAX_GAIN:.0%} and were capped "
+              f"(possible glitches); see {PICKS_FILE.name}")
 
 
 if __name__ == "__main__":
