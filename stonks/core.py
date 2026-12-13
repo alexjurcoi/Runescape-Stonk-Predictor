@@ -9,18 +9,16 @@ core.py - the shared pieces used by backtest.py and picks.py. Not run directly.
 """
 import json
 import time
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from fetch_trade_history import HOURS, RAW_DIR, price_volume_pairs
+from .config import DATA, HOME as ROOT
+from .download import PRICES_DIR as RAW_DIR, price_volume_pairs
 
-ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
-DATASET_ALL = DATA / "dataset_all.parquet"      # every item, 2026 (build_dataset.py --all-items)
-DATASET_LONG = DATA / "dataset_long.parquet"    # every item, 2019 on (update.py --long)
+DATASET_ALL = DATA / "dataset_all.parquet"      # every item, 2026 (main.py --update)
+DATASET_LONG = DATA / "dataset_long.parquet"    # every item, 2019 on (main.py --update --long)
 ITEMS_CSV = DATA / "items.csv"                  # names and buy limits, from collect.py
 DAY = 86400
 
@@ -269,7 +267,7 @@ def add_trade_columns(df, clean, horizons):
 
     def per_day(col):
         v = wide(col).reindex(columns=cols).fillna(0)
-        return v.rolling(VOLUME_DAYS, min_periods=1).mean() * 24 / len(HOURS)
+        return v.rolling(VOLUME_DAYS, min_periods=1).mean()      # hourly data: 24 hours a day
 
     tables = {
         "trade_logp": logp,

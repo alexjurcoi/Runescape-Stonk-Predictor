@@ -18,10 +18,10 @@ Each run (once a day, after update.py and backtest.py):
   Profit %  average return per pick after all costs (positive = gold made)
   Win %     share of weeks in which the picks made money on average
 
-Run:  python picks.py
-Redo: python picks.py --redo   (replace TODAY's picks and retrain the models, e.g. after a
+Run:  python main.py --picks
+Redo: python main.py --picks --redo   (replace TODAY's picks and retrain the models, e.g. after a
       change to the rules. Past days are never replaced.)
-Test: python picks.py --as-of 2026-11-01   (picks as if it were that day, using
+Test: python main.py --picks --as-of 2026-11-01   (picks as if it were that day, using
       only what was known then; saved and scored separately as SIMULATED)
 """
 import re
@@ -32,7 +32,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from core import (APPROVED_FILE, DATA, DATASET_ALL, MAX_SHARE_OF_VOLUME, OPEN_UP_TO,
+from .core import (APPROVED_FILE, DATA, DATASET_ALL, MAX_SHARE_OF_VOLUME, OPEN_UP_TO,
                   PICK_HORIZONS, PRICE_LABELS, ROOT, STRATEGIES, TRADE_FEATURES,
                   add_trade_columns, as_date, clean_trades, fit, item_info, load_dataset,
                   target, to_day, top_mask, tradable)

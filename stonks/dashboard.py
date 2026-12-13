@@ -3,7 +3,7 @@ app.py - RS3 Grand Exchange dashboard (Dash).
 
 Run:   python app.py      then open http://127.0.0.1:8050 in a browser.
 Tabs:
-  Movers  reads the Parquet files written by collect.py (through data.py)
+  Movers  reads the saved hourly and guide prices (through data.py)
   Picks   today's picks from picks.py (biggest expected gold first), the backtest's approved
           ranges, past picks' score; "Refresh picks" re-runs picks.py --redo
   Flips   the newest flips.py table; "Refresh flips" runs flips.py (the only API call)
@@ -15,7 +15,6 @@ import subprocess
 import sys
 import threading
 from datetime import date, datetime
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -24,11 +23,12 @@ from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html, no_upda
 from dash.dash_table.Format import Format, Group, Scheme, Sign
 from plotly.subplots import make_subplots
 
-import data
+from . import data
+from .config import APP_DIR, HOME, LOGS, self_command
 
 HORIZONS = {"1d": 1, "7d": 7, "14d": 14, "30d": 30, "90d": 90, "6m": 182}
 GREEN, RED = "#3fb950", "#f85149"
-# theme colours (the rest of the look is in assets/zz_theme.css)
+# theme colours (the rest of the look is in assets/theme.css)
 BG, PANEL, HEAD, LINE, TEXT, MUTED, GOLD = ("#0b0f17", "#121925", "#1b2433", "#253044",
                                             "#e6edf3", "#8b98a9", "#f2c14e")
 FONT = 'Inter, "Segoe UI", system-ui, -apple-system, sans-serif'
@@ -36,14 +36,16 @@ FONT = 'Inter, "Segoe UI", system-ui, -apple-system, sans-serif'
 GP = Format(group=Group.yes, precision=0, scheme=Scheme.fixed)       # 1,234,567
 PCT = Format(precision=1, scheme=Scheme.fixed, sign=Sign.positive)   # +12.3
 
-app = Dash(__name__, title="RS3 Stonks")
+app = Dash(__name__, title="RS3 Stonks", assets_folder=str(APP_DIR / "assets"))
 
-ROOT = Path(__file__).resolve().parent
+ROOT = HOME
 PICKS_DIR = ROOT / "data" / "picks"
 FLIPS_DIR = ROOT / "data" / "flips"
 APPROVED_FILE = ROOT / "data" / "approved_ranges.csv"
 SCORE_FILE = ROOT / "data" / "picks_score.csv"
-DAILY_LOG = ROOT / "logs" / "daily.log"
+DAILY_LOG = LOGS / "daily.log"
+# the jobs the app can start, by the name the rest of this file uses
+JOBS = {"picks.py": "--picks", "flips.py": "--flips"}
 HOLDS = [5, 10, 15, 30]          # must match PICK_HORIZONS in core.py
 # what each 0.1 of model skill means (lower edge, label, colour)
 # what each level means in practice (shown in the "What the skill levels mean" box)
@@ -89,6 +91,10 @@ HEADER_TIPS = {
                       "spread, for instant trades). An estimate, not a promise."),
     "expected_gp_profit": ("GP to invest x Predicted %: the gold you'd make if the model is "
                            "right."),
+    "confidence": ("How much to trust this pick: how well the model ranked items in its "
+                   "price range (for this way of trading and hold) when tested on past days. "
+                   "0 = no better than random (bad), 1 = perfect. Hover a cell for what its "
+                   "level means."),
     # track record / past picks
     "passed": ("Proven = made money in most weeks over 100+ picks. Opened = made money, but on "
                "too few picks or in too few weeks to count as proven yet."),
@@ -132,7 +138,8 @@ def control(label, component):
     return html.Div([html.Label(label), component], className="control")
 
 
-def dark_table(table_id, columns, pct_columns, left_columns, sortable=True, tips=None, **extra):
+def dark_table(table_id, columns, pct_columns, left_columns, sortable=True, tips=None,
+               extra_styles=(), **extra):
     """
     A DataTable with the dashboard's dark styling; callbacks fill in the rows.
     Every column header explains itself on hover: HEADER_TIPS, overridden by `tips`.
@@ -173,6 +180,7 @@ def dark_table(table_id, columns, pct_columns, left_columns, sortable=True, tips
                 "backgroundColor": "rgba(63, 185, 80, 0.10)", "fontWeight": 600} for c in pct_columns]
             + [{"if": {"filter_query": f"{{{c}}} < 0", "column_id": c}, "color": RED,
                 "backgroundColor": "rgba(248, 81, 73, 0.10)", "fontWeight": 600} for c in pct_columns]
+            + list(extra_styles)
         ),
     )
 
@@ -211,12 +219,27 @@ def short_gp(x):
     return f"{x:,.0f}"
 
 
+def confidence_styles(column):
+    """Colour a confidence column by its level: the level's background, and a text colour
+    that goes red (weak) -> gold (fair) -> green (good and up)."""
+    styles = []
+    for k, (edge, _, colour) in enumerate(SKILL_BANDS):
+        top = SKILL_BANDS[k + 1][0] if k + 1 < len(SKILL_BANDS) else 99
+        text = GREEN if edge >= 0.2 else GOLD if edge >= 0.1 else RED
+        styles.append({"if": {"filter_query": f"{{{column}}} >= {edge} && {{{column}}} < {top}",
+                              "column_id": column},
+                       "backgroundColor": colour, "color": text, "fontWeight": 700})
+    return styles
+
+
 def picks_table():
     """Today's picks (newest file from picks.py)."""
     return dark_table("picks-table", columns=[
         {"name": "Way", "id": "strategy"},
         {"name": "Range", "id": "bucket"},
         {"name": "Item", "id": "name"},
+        {"name": "Confidence", "id": "confidence", "type": "numeric",
+         "format": Format(precision=2, scheme=Scheme.fixed)},
         {"name": "Guide price", "id": "guide_price", "type": "numeric", "format": GP},
         {"name": "Spread %", "id": "spread_pct", "type": "numeric", "format": PCT},
         {"name": "Traded/day", "id": "traded_per_day", "type": "numeric", "format": GP},
@@ -226,7 +249,7 @@ def picks_table():
         {"name": "Predicted %", "id": "predicted_pct", "type": "numeric", "format": PCT},
         {"name": "Expected profit", "id": "expected_gp_profit", "type": "numeric", "format": GP},
     ], pct_columns=["predicted_pct"], left_columns=["strategy", "bucket", "name"], page_action="none",
-       tips={"strategy": WAY_HEADER_TIP})
+       tips={"strategy": WAY_HEADER_TIP}, extra_styles=confidence_styles("confidence"))
 
 
 def approved_table():
@@ -243,7 +266,8 @@ def approved_table():
        tips={"strategy": WAY_HEADER_TIP, "rank_corr": SKILL_HEADER_TIP,
              "profit_pct": "Average profit per pick when tested on past days, after all costs.",
              "win_pct": "Share of weeks, when tested on past days, in which the picks made money.",
-             "picks": ("How many picks the track record is based on. More = more reliable.")})
+             "picks": ("How many picks the track record is based on. More = more reliable.")},
+       extra_styles=confidence_styles("rank_corr"))
 
 
 def score_table():
@@ -314,15 +338,40 @@ SKILL_HEADER_TIP = ("How well the model put items in the right order when tested
                     "better than random (bad), 1 = perfect. Hover a cell for what its level means.")
 
 
+def number(x):
+    return isinstance(x, (int, float)) and not pd.isna(x)
+
+
+def confidence_tip(r):
+    """Hover text for a pick's confidence: its level, how sure, and the range's track record."""
+    x = r["confidence"]
+    level, name, meaning = band_of(x)
+    lo, hi = r.get("skill_lo"), r.get("skill_hi")
+    sure = (f"Likely somewhere between {lo:.2f} and {hi:.2f}." if number(lo) and number(hi)
+            and hi - lo >= 0.005 else "Not enough weeks yet to say how much it varies.")
+    record = ""
+    if number(r.get("track_profit")):
+        record = (f"\n\n**Track record** ({r['bucket']}, {r['strategy']}): "
+                  f"{r['track_profit']:+.1f}% profit per pick after all costs, in profit "
+                  f"{r['track_win']:.0f}% of weeks, over {r['track_picks']:,.0f} picks"
+                  + ("" if r.get("passed") in (None, "yes") else
+                     ". Not proven yet (too few picks or winning weeks)") + ".")
+    return (f"**Confidence {x:.2f}: {name}** ({level})\n\n{meaning} {sure}{record}\n\n"
+            "It's the confidence for items in this price range, from past tests: the model "
+            "doesn't rate single items.")
+
+
 def way_tooltips(rows):
-    """Per-row hover text for the Way (and Skill) cells of a table."""
+    """Per-row hover text for the Way, Confidence and Skill cells of a table."""
     tips = []
     for r in rows:
         tip = {}
         if r.get("strategy") in WAY_TIPS:
             tip["strategy"] = {"value": WAY_TIPS[r["strategy"]], "type": "markdown"}
-        if isinstance(r.get("rank_corr"), (int, float)) and not pd.isna(r["rank_corr"]):
+        if number(r.get("rank_corr")):
             tip["rank_corr"] = {"value": band_tip(r["rank_corr"]), "type": "markdown"}
+        if number(r.get("confidence")):
+            tip["confidence"] = {"value": confidence_tip(r), "type": "markdown"}
         tips.append(tip)
     return tips
 
@@ -352,13 +401,16 @@ def in_price_range(df, column, low, high):
 
 
 def run_script(args, timeout):
-    """Run one of the project's scripts with this Python; '' if fine, else its last error line."""
-    run = subprocess.run([sys.executable, *args], cwd=ROOT, capture_output=True, text=True,
-                         timeout=timeout)
+    """Run one of the program's jobs (e.g. picks) as its own process; '' if fine, else its last error line."""
+    command = self_command(JOBS.get(args[0], args[0]), *args[1:])
+    no_window = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
+    run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+                         encoding="utf-8", errors="replace", creationflags=no_window)
     if run.returncode == 0:
         return ""
     lines = (run.stderr or run.stdout).strip().splitlines()
-    return f"{args[0]} failed: {lines[-1] if lines else 'no output'}"
+    job = args[0].replace(".py", "")
+    return f"{job} failed: {lines[-1] if lines else 'no output'}"
 
 
 # ---------------------------------------------------------------- picks on opening
@@ -473,7 +525,7 @@ app.layout = html.Div(className="page", style={"maxWidth": "none", "width": "100
                                                             for h in HOLDS])),
                 html.Button("Refresh picks", id="picks-refresh", n_clicks=0,
                             title="Re-run picks.py --redo: retrains the models on the latest "
-                                  "data from update.py and replaces today's picks (a few minutes)"),
+                                  "data from the last daily update and replaces today's picks (a few minutes)"),
                 control("Min price (gp)", dcc.Input(id="picks-min", type="number", min=0,
                                                     placeholder="any", debounce=True)),
                 control("Max price (gp)", dcc.Input(id="picks-max", type="number", min=0,
@@ -484,20 +536,6 @@ app.layout = html.Div(className="page", style={"maxWidth": "none", "width": "100
                                                         placeholder="any", debounce=True)),
             ]),
             html.Div(id="picks-status", className="status"),
-            html.Div(className="card", children=[
-                html.Div(className="title-row", children=[
-                    html.H2(id="skill-title"),
-                    html.Span("ⓘ", className="info-dot", title=(
-                        "Each bar: how well the model ranked items in that price range when we "
-                        "tested it on past days (its track record).\n"
-                        "Hover a bar, or a level name along the top, for what it means.\n"
-                        "Confidence: 0 = no better than random (bad), 1 = perfect.\n"
-                        "Whiskers = rough 95% range (long = less certain).\n"
-                        "\"opened\" = made money in the track record, but not proven yet "
-                        "(too few picks or too few winning weeks).\n"
-                        "Past results, not a guarantee."))]),
-                dcc.Graph(id="skill-chart", config={"displayModeBar": False}),
-            ]),
             dcc.Loading(html.Div(className="card", children=[html.H2(id="picks-title"),
                                                              picks_table()])),
             html.Div(className="tables", children=[
@@ -549,7 +587,8 @@ app.layout = html.Div(className="page", style={"maxWidth": "none", "width": "100
 def update_summary(min_price, min_volume, _):
     counts = data.hour_counts()
     if counts.empty:
-        return [], "No data saved yet. Is collect.py running?"
+        return [], ("No prices saved yet. The first download is running in the background: "
+                    "prices appear within the hour, the full history and picks within a few hours.")
 
     newest = pd.Timestamp(counts.index.max(), unit="s", tz="UTC").tz_convert(data.TIMEZONE)
     skipped = len(counts) - len(data.trusted_hours())
@@ -609,8 +648,6 @@ def update_movers(horizon, min_price, min_volume, top_n, _):
     Output("approved-table", "data"),
     Output("score-table", "data"),
     Output("picks-status", "children"),
-    Output("skill-chart", "figure"),
-    Output("skill-title", "children"),
     Output("picks-table", "tooltip_data"),
     Output("approved-table", "tooltip_data"),
     Output("approved-title", "children"),
@@ -630,7 +667,7 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
     if ctx.triggered_id == "picks-refresh":
         # retrains the models and replaces today's picks for every hold: several minutes
         error = run_script(["picks.py", "--redo"], timeout=3600)
-        status = error or "picks refreshed just now (using the data from the last update.py)"
+        status = error or "picks refreshed just now (using the data from the last daily update)"
     else:
         make_picks_in_background()          # only does anything if none were made today
     if BACKGROUND["running"]:
@@ -639,20 +676,26 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
                   "newest saved picks are shown until then")
     elif BACKGROUND["note"] and ctx.triggered_id != "picks-refresh":
         status = BACKGROUND["note"]
+    ok = pd.DataFrame()
+    if APPROVED_FILE.exists():
+        ok = pd.read_csv(APPROVED_FILE).rename(columns=lambda c: c.replace("_%", "_pct"))
+        if "hold_days" not in ok:                   # from an older backtest.py: 10-day only
+            ok["hold_days"] = 10
+        ok = ok[ok["hold_days"] == hold]
     path = (newest(PICKS_DIR, f"picks_*_{hold}d.csv")
             or (newest(PICKS_DIR, "picks_????-??-??.csv") if hold == 10 else None))  # older name
     if path is None:
         picks, title = [], "No picks yet: press Refresh picks (or wait for the daily task)"
     else:
-        all_picks = read_notes_csv(path)
+        all_picks = with_confidence(read_notes_csv(path), ok)
         df = in_price_range(all_picks, "guide_price", low, high)
         df = in_price_range(df, "expected_gp_profit", min_profit, None)
         df = in_price_range(df, "gp_to_invest", None, max_invest)
         if all_picks.empty:
             picks, title = [], f"{hold}-day picks for {path.stem[6:16]}: " + (
                 "none passed the filters today" if hold_has_track_record(hold) else
-                f"no track record for {hold}-day holds yet. Run backtest.py; the picks will "
-                "then be remade here automatically")
+                f"no track record for {hold}-day holds yet. The daily update builds it; the picks "
+                "are then remade here automatically")
         elif df.empty:
             picks, title = [], f"Picks for {path.stem[6:16]}: none match these filters"
         else:
@@ -662,12 +705,6 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
             title = (f"Picks for {r['date']}: buy on {r['buy_on']}, sell on {r['sell_on']} "
                      f"· {shown} picks · invest {df['gp_to_invest'].sum():,.0f} gp, "
                      f"expected profit {df['expected_gp_profit'].sum():,.0f} gp")
-    ok = pd.DataFrame()
-    if APPROVED_FILE.exists():
-        ok = pd.read_csv(APPROVED_FILE).rename(columns=lambda c: c.replace("_%", "_pct"))
-        if "hold_days" not in ok:                   # from an older backtest.py: 10-day only
-            ok["hold_days"] = 10
-        ok = ok[ok["hold_days"] == hold]
     approved = records(ok)
     sc = pd.DataFrame()
     if SCORE_FILE.exists():
@@ -676,124 +713,21 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
             sc = sc[sc["hold_days"] == hold]
     score = records(sc)
     if not score:
-        status += f" · no {hold}-day picks scored yet (each needs its {hold} days)"
-    figure, skill_title = skill_figure(ok, hold)
-    return (picks, title, approved, score, status, figure, skill_title, way_tooltips(picks),
+        status = " · ".join(x for x in [status, f"no {hold}-day picks scored yet (each needs "
+                                                  f"its {hold} days)"] if x)
+    return (picks, title, approved, score, status, way_tooltips(picks),
             way_tooltips(approved), f"Track record by price range ({hold}-day hold, tested on past days)",
             not BACKGROUND["running"])
 
 
-def skill_figure(ok, hold):
-    """Bars: the backtest skill per price range for this hold, on coloured 0.1 bands."""
-    if ok.empty:
-        return empty_figure("No track record for this hold yet: run backtest.py"), \
-            f"Model confidence, {hold}-day hold"
-    ok = ok.copy()
-    if "passed" not in ok:
-        ok["passed"] = "yes"
-    ok["_pass"] = ok["passed"] == "yes"
-    # the way of trading picks.py uses in each range (passed first, then best profit)
-    best = ok.sort_values(["_pass", "profit_pct"], ascending=False).drop_duplicates("bucket")
-    order = {b: k for k, b in enumerate(data_ranges(best))}
-    best = best.assign(_o=best["bucket"].map(order)).sort_values("_o")
-    labels = [f"{b} ({s}{'' if p else ', opened'})"
-              for b, s, p in zip(best["bucket"], best["strategy"], best["_pass"])]
-    skill = best["rank_corr"]
-    lo = best.get("skill_lo", skill)
-    hi = best.get("skill_hi", skill)
-
-    def band_colour(x):
-        colour = SKILL_BANDS[0][2]
-        for edge, _, c in SKILL_BANDS:
-            if x >= edge:
-                colour = c
-        return colour
-
-    xmax = max(0.5, float(np.nanmax(hi)) + 0.05) if len(best) else 0.5
-    xmin = min(0.0, float(np.nanmin(lo)) - 0.05) if len(best) else 0.0
-    fig = go.Figure()
-    for k, (edge, label, colour) in enumerate(SKILL_BANDS):
-        top = SKILL_BANDS[k + 1][0] if k + 1 < len(SKILL_BANDS) else xmax
-        left, right = max(edge, xmin), min(top, xmax)
-        if right <= left:
-            continue
-        fig.add_vrect(x0=left, x1=right, fillcolor=colour, opacity=0.55, line_width=0, layer="below")
-        level, name, text = SKILL_MEANING[k]
-        fig.add_annotation(x=(left + right) / 2, y=1.0, yref="paper", yanchor="bottom",
-                           text=f"{level} · {name}", showarrow=False,
-                           font=dict(size=11, color="#c9d4e2"),
-                           hovertext=f"<b>Confidence {level}: {name}</b><br>{wrap(text)}",
-                           hoverlabel=dict(bgcolor="#1b2433", bordercolor=GOLD,
-                                           font=dict(family=FONT, size=13, color="#e6edf3")))
-    fig.add_trace(go.Bar(
-        y=labels, x=skill, orientation="h",
-        marker_color=[GREEN if x >= 0.2 else GOLD if x >= 0.1 else RED for x in skill],
-        error_x=dict(type="data", symmetric=False, array=(hi - skill).fillna(0),
-                     arrayminus=(skill - lo).fillna(0), color="#c9d4e2", thickness=1.2),
-        text=[f"{x:.2f}" for x in skill], textposition="outside", cliponaxis=False,
-        customdata=[bar_tip(*r) for r in zip(best["bucket"], best["strategy"], best["_pass"],
-                                              skill, lo, hi, best["profit_pct"], best["win_pct"],
-                                              best["picks"])],
-        hovertemplate="%{customdata}<extra></extra>",
-    ))
-    fig.add_vline(x=0, line_color=RED, line_width=2)
-    fig.update_xaxes(range=[xmin, xmax], dtick=0.1,
-                     title_text="confidence (0 = no better than random, 1 = perfect)",
-                     gridcolor="#253044", zeroline=False)
-    fig.update_yaxes(autorange="reversed")
-    fig.update_layout(height=90 + 34 * len(best), showlegend=False, bargap=0.35,
-                      margin=dict(l=10, r=40, t=34, b=40))
-    style_figure(fig)
-    # after style_figure, which sets the price chart's "x unified" hover
-    fig.update_layout(hovermode="closest", hoverlabel=dict(
-        bgcolor="#1b2433", bordercolor=GOLD, align="left",
-        font=dict(family=FONT, size=13, color="#e6edf3")))
-    weights = best["picks"].astype(float)
-    overall = float(np.average(skill, weights=weights)) if weights.sum() > 0 else float(skill.mean())
-    word = next((lab.split(": ", 1)[1] for e, lab, _ in reversed(SKILL_BANDS) if overall >= e),
-                SKILL_BANDS[0][1])
-    return fig, f"Model confidence, {hold}-day hold: {overall:.2f} overall ({word.split(':')[0].split(',')[0]})"
-
-
-def bar_tip(bucket, way, proven, x, lo, hi, profit, win, picks):
-    """The hover text for one confidence bar: same font and spacing in every part."""
-    level, name, meaning = band_of(x)
-    if pd.notna(lo) and pd.notna(hi) and hi - lo >= 0.005:
-        sure = f"Likely somewhere between {lo:.2f} and {hi:.2f}."
-    else:
-        sure = "Not enough weeks yet to say how much it varies."
-    way_text = WAY_TIPS.get(way, "").split(": ", 1)[-1]
-    way_text = way_text[:1].upper() + way_text[1:]
-    parts = [
-        f"<b>Items {bucket}, traded {way}</b>"
-        + ("" if proven else "<br>Opened: made money, but not proven yet (too few picks or "
-                             "winning weeks)"),
-        f"<b>Confidence {x:.2f}: {name}</b><br>{wrap(meaning)}<br>{wrap(sure)}",
-        f"<b>Track record</b><br>"
-        + wrap(f"Tested on past days: {profit:+.1f}% profit per pick after all costs, "
-               f"in profit {win:.0f}% of weeks, over {picks:,.0f} picks."),
-        f"<b>How to trade it ({way})</b><br>{wrap(way_text)}",
-    ]
-    return "<br><br>".join(parts)
-
-
-def wrap(text, width=60):
-    """Break long hover text into lines (Plotly doesn't wrap)."""
-    words, lines, line = text.split(), [], ""
-    for w in words:
-        if len(line) + len(w) + 1 > width and line:
-            lines.append(line)
-            line = w
-        else:
-            line = f"{line} {w}".strip()
-    return "<br>".join(lines + [line])
-
-
-def data_ranges(frame):
-    """The price ranges in their natural order (cheapest first)."""
-    order = ["<10k", "10k-100k", "100k-500k", "500k-1M", "1M-2M", "2M-5M", "5M-15M",
-             "15M-50M", "50M-500M", "500M+"]
-    return [b for b in order if b in set(frame["bucket"])]
+def with_confidence(picks, ok):
+    """Each pick gets the confidence (and track record) of its price range and way of trading."""
+    if picks.empty or ok.empty or "strategy" not in picks:
+        return picks.assign(confidence=np.nan)
+    cols = {"rank_corr": "confidence", "profit_pct": "track_profit", "win_pct": "track_win",
+            "picks": "track_picks"}
+    keep = ["bucket", "strategy", *cols, *[c for c in ("skill_lo", "skill_hi", "passed") if c in ok]]
+    return picks.merge(ok[keep].rename(columns=cols), on=["bucket", "strategy"], how="left")
 
 
 @app.callback(
@@ -891,7 +825,7 @@ def empty_figure(message):
 
 
 def price_figure(df, guide, name):
-    """Hourly high/low trade prices + volume; daily guide price (from backfill.py) if saved."""
+    """Hourly high/low trade prices + volume; daily guide price if saved."""
     volume = df["highPriceVolume"].fillna(0) + df["lowPriceVolume"].fillna(0)
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
                         row_heights=[0.75, 0.25], vertical_spacing=0.04)
@@ -910,6 +844,3 @@ def price_figure(df, guide, name):
     fig.update_layout(title=name, height=520)
     return style_figure(fig)
 
-
-if __name__ == "__main__":
-    app.run(debug=True)

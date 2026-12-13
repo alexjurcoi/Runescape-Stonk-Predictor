@@ -3,9 +3,8 @@ flips.py - today's flips: items where buying at the instant-sell price and selli
 at the instant-buy price makes money after tax. No model: straight from recent trades.
 Run it any time; margins change by the hour.
 
-  1. Downloads the last 24 hours of trade prices (all items, one request per hour,
-     1 second apart). Hours already downloaded are kept in data/trade_recent/, so a
-     rerun only fetches the new ones.
+  1. Makes sure the last 24 hours of trade prices are saved in data/prices/ (the
+     hourly collect usually has them already; any missing hour is downloaded).
   2. Per item: average instant-buy and instant-sell price, trades on each side,
      and the time of the last trade.
   3. Keeps items that trade on BOTH sides (a flip needs buyers and sellers) and
@@ -14,26 +13,23 @@ Run it any time; margins change by the hour.
 The profit assumes your offers fill: buy offer at the instant-sell price, sell offer
 at the instant-buy price. They don't always, so it's a best case.
 
-Run:  python flips.py
-Needs the RS3_USER_AGENT environment variable (same as collect.py).
+Run:  python main.py --flips
 """
-import os
 import sys
 import time
 
 import numpy as np
 import pandas as pd
-import requests
 
-from core import DATA, MAX_RATIO, MIN_RATIO, SELL_TAX, item_info
-from fetch_trade_history import PAUSE, fetch_hour, price_volume_pairs
+from .core import DATA, MAX_RATIO, MIN_RATIO, SELL_TAX, item_info
+from .download import (STEP, day_file, fetch_missing_hours, make_session,
+                       price_volume_pairs, prices_lock)
 
 WINDOW_HOURS = 24
 MIN_SIDE_TRADES = 10       # at least this many instant-buys AND instant-sells in the window
 TAX_FREE_BELOW = 50        # items selling under 50 gp pay no tax
 FLIP_SHARE = 0.10          # buy at most this share of the day's trades on the thinner side
 SHOW = 30                  # rows to print (all of them go in the file)
-CACHE_DIR = DATA / "trade_recent"
 OUT_DIR = DATA / "flips"
 
 COLUMN_NOTES = """\
@@ -54,33 +50,19 @@ COLUMN_NOTES = """\
 """
 
 
-def recent_hours(session, now):
-    """The last WINDOW_HOURS complete hours of trades, using the cache where possible."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    this_hour = now // 3600 * 3600
-    wanted = [this_hour - k * 3600 for k in range(WINDOW_HOURS, 0, -1)]
-    frames = []
-    for ts in wanted:
-        path = CACHE_DIR / f"{ts}.parquet"
-        if path.exists():
-            frames.append(pd.read_parquet(path))
-            continue
-        time.sleep(PAUSE)
-        try:
-            df = fetch_hour(session, ts)
-        except Exception as e:
-            print(f"  {pd.to_datetime(ts, unit='s'):%m-%d %H:00} failed ({e}); skipped")
-            continue
-        if not df.empty:
-            df["id"] = df["id"].astype(str)
-            df.to_parquet(path, index=False)
-            frames.append(df)
-    for old in CACHE_DIR.glob("*.parquet"):          # drop hours older than 2 windows
-        if int(old.stem) < this_hour - 2 * WINDOW_HOURS * 3600:
-            old.unlink()
+def recent_hours(now):
+    """The last WINDOW_HOURS finished hours of trades, downloading any not saved yet."""
+    newest = now - now % STEP - STEP                    # start of the last finished hour
+    start = newest - (WINDOW_HOURS - 1) * STEP
+    with prices_lock(wait=False) as taken:
+        if taken:              # if another job is downloading, it's getting these hours anyway
+            fetch_missing_hours(make_session(), start, newest)
+    files = sorted({day_file(ts) for ts in range(start, newest + 1, STEP)})
+    frames = [pd.read_parquet(f) for f in files if f.exists()]
     if not frames:
         sys.exit("no trade data came back; try again later")
-    return pd.concat(frames, ignore_index=True)
+    raw = pd.concat(frames, ignore_index=True)
+    return raw[raw["snapshot_time"].between(start, newest)]
 
 
 def summarize(raw, now):
@@ -130,13 +112,8 @@ def flips(items):
 
 
 def main():
-    ua = os.environ.get("RS3_USER_AGENT")
-    if not ua:
-        sys.exit("set the RS3_USER_AGENT environment variable first (same one collect.py uses)")
-    session = requests.Session()
-    session.headers.update({"User-Agent": ua})
     now = int(time.time())
-    raw = recent_hours(session, now)
+    raw = recent_hours(now)
     f = flips(summarize(raw, now))
 
     when = pd.to_datetime(now, unit="s")

@@ -1,25 +1,20 @@
 """
 data.py - loading and analysis helpers for the Dash app (and notebooks).
 
-Two kinds of price data:
-  * hourly trade prices  - data/prices/       (collect.py)
-  * daily guide prices   - data/history/      (backfill.py, full history per item)
-                           data/guide_daily/  (collect.py, every item, once a day)
+Two kinds of price data (all downloaded by download.py):
+  * hourly trade prices  - data/prices/
+  * daily guide prices   - data/history/, data/history_all/  (full history per item)
+                           data/guide_daily/                 (every item, once a day)
 Movers use hourly trades when there is enough history, otherwise guide prices.
 Imported, never run directly, so there is no main().
 """
 
 import time
-from pathlib import Path
 
 import pandas as pd
 import pyarrow.dataset as ds
 
-ROOT = Path(__file__).resolve().parent
-PRICES_DIR = ROOT / "data" / "prices"
-ITEMS_CSV = ROOT / "data" / "items.csv"
-HISTORY_DIR = ROOT / "data" / "history"         # daily guide prices from backfill.py
-GUIDE_DIR = ROOT / "data" / "guide_daily"       # daily guide snapshots from collect.py
+from .download import GUIDE_DIR, HISTORY_ALL_DIR, HISTORY_DIR, ITEMS_CSV, PRICES_DIR
 
 STEP = 3600                    # one hour, in seconds
 DAY = 86400
@@ -35,6 +30,8 @@ def _dataset():
 
 def item_names():
     """Item id -> name, from items.csv."""
+    if not ITEMS_CSV.exists():                  # first run, before the first download
+        return pd.Series(dtype=str, name="name")
     items = pd.read_csv(ITEMS_CSV, dtype={"id": str}, usecols=["id", "name"])
     return items.set_index("id")["name"]
 
@@ -62,6 +59,8 @@ def hour_counts(max_age=300):
     Reads only the snapshot_time column, and reuses the answer for max_age seconds.
     """
     if time.time() - _counts_cache["loaded_at"] > max_age:
+        if not any(PRICES_DIR.glob("*.parquet")):      # first run: nothing saved yet
+            return pd.Series(dtype="int64")
         times = _dataset().to_table(columns=["snapshot_time"]).column("snapshot_time")
         _counts_cache["counts"] = times.to_pandas().value_counts().sort_index()
         _counts_cache["loaded_at"] = time.time()
@@ -94,12 +93,12 @@ _guide_cache = {"loaded_at": 0.0, "table": None}
 def guide_table(max_age=600):
     """
     Every saved daily guide price: id, timestamp, day, price, volume.
-    Combines backfill.py's history with collect.py's daily snapshots, keeping one
+    Combines the full histories with the daily snapshots, keeping one
     price per item per day. Reused for max_age seconds.
     """
     if time.time() - _guide_cache["loaded_at"] > max_age:
         parts = []
-        for folder in (HISTORY_DIR, GUIDE_DIR):
+        for folder in (HISTORY_DIR, HISTORY_ALL_DIR, GUIDE_DIR):
             if folder.exists() and any(folder.glob("*.parquet")):
                 table = ds.dataset(folder, format="parquet").to_table(
                     columns=["id", "timestamp", "price", "volume"])
@@ -207,7 +206,7 @@ def guide_movers(days, min_price=0):
     """
     g = guide_table()
     if g.empty:
-        return None, "No guide prices saved (run backfill.py)."
+        return None, "No guide prices saved (it's downloaded by the daily update)."
 
     newest_day = g["day"].max()
     target_day = newest_day - days
@@ -216,7 +215,7 @@ def guide_movers(days, min_price=0):
     latest = latest.sort_values("day").groupby("id").last()
     past = g[(g["day"] <= target_day) & (g["day"] >= target_day - GUIDE_TOLERANCE_DAYS)]
     if past.empty:
-        return None, f"Guide history doesn't reach back {days} days (run backfill.py)."
+        return None, f"Guide history doesn't reach back {days} days (it's downloaded by the daily update)."
     past = past.sort_values("day").groupby("id").last()
 
     both = latest[["price", "volume"]].join(past[["price", "volume"]],

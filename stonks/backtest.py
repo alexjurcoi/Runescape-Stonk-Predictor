@@ -29,10 +29,10 @@ Prints only the results and the approved ranges. Everything else (market
 returns, items per day, every pick) is saved to data/backtest_details.csv and
 data/backtest_picks.parquet.
 
-Run:  python backtest.py          10-day tests only (all that picks.py uses)
-      python backtest.py --long   also the 90/180-day tests (needs
+Run:  python main.py --backtest          10-day tests only (all that picks.py uses)
+      python main.py --backtest --long   also the 90/180-day tests (needs
                                   data/dataset_long.parquet, from update.py --long)
-      python backtest.py --diagnose   also: with hindsight, the items that really made
+      python main.py --backtest --diagnose   also: with hindsight, the items that really made
                                   2m+ in 10 days, and which step of picks.py removed them
 """
 import sys
@@ -41,7 +41,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, BIG_GAIN, MIN_FILL_TRADES,
+from .core import (APPROVED_FILE, DATA, DATASET_ALL, DATASET_LONG, GUIDE_FEATURES, BIG_GAIN, MIN_FILL_TRADES,
                   MIN_AGE_DAYS, MIN_GP_PROFIT, MIN_PRICE, OPEN_RANGES, OPEN_UP_TO, PRICE_BINS, is_liquid, position_size, PASS_PICKS, PASS_PROFIT, PASS_WIN, PRICE_LABELS,
                   SELL_TAX, STRATEGIES, TRADE_FEATURES, add_trade_columns, as_date,
                   clean_trades, fit, item_info, item_spreads, load_dataset, rank_corr_by_day,
