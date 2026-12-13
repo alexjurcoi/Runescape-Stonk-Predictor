@@ -28,6 +28,7 @@ from .download import (STEP, day_file, fetch_missing_hours, make_session,
 WINDOW_HOURS = 24
 MIN_SIDE_TRADES = 10       # at least this many instant-buys AND instant-sells in the window
 TAX_FREE_BELOW = 50        # items selling under 50 gp pay no tax
+TAX_FREE_IDS = {29492}     # bonds pay no Grand Exchange tax
 FLIP_SHARE = 0.10          # buy at most this share of the day's trades on the thinner side
 SHOW = 30                  # rows to print (all of them go in the file)
 OUT_DIR = DATA / "flips"
@@ -38,7 +39,7 @@ COLUMN_NOTES = """\
 # instabuy           average instant-buy price (what impatient buyers paid); sell your offer here
 # instasell          average instant-sell price (what impatient sellers took); buy your offer here
 # margin             instabuy - instasell, per item
-# tax                2% of the sell price (instabuy), per item; none under 50 gp
+# tax                2% of the sell price (instabuy), per item; none under 50 gp or on bonds
 # profit             margin - tax, per item
 # roi_%              profit / instasell
 # buys, sells        instant-buys and instant-sells in the window (both matter: a flip needs each side)
@@ -92,7 +93,8 @@ def summarize(raw, now):
 def flips(items):
     f = items[(items["buys"] >= MIN_SIDE_TRADES) & (items["sells"] >= MIN_SIDE_TRADES)].copy()
     f["margin"] = f["instabuy"] - f["instasell"]
-    f["tax"] = np.where(f["instabuy"] >= TAX_FREE_BELOW, np.floor(f["instabuy"] * SELL_TAX), 0)
+    taxed = (f["instabuy"] >= TAX_FREE_BELOW) & ~f.index.astype(int).isin(TAX_FREE_IDS)
+    f["tax"] = np.where(taxed, np.floor(f["instabuy"] * SELL_TAX), 0)
     f["profit"] = f["margin"] - f["tax"]
     f = f[f["profit"] > 0]
     f["roi_%"] = (f["profit"] / f["instasell"] * 100).round(1)

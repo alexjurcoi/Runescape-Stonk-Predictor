@@ -32,7 +32,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from .core import (APPROVED_FILE, DATA, DATASET_ALL, MAX_SHARE_OF_VOLUME, OPEN_UP_TO,
+from .core import (APPROVED_FILE, DATA, DATASET_ALL, MAX_SHARE_OF_VOLUME, OPEN_UP_TO, SELL_TAX,
                   PICK_HORIZONS, PRICE_LABELS, ROOT, STRATEGIES, TRADE_FEATURES,
                   add_trade_columns, as_date, clean_trades, fit, item_info, load_dataset,
                   target, to_day, top_mask, tradable)
@@ -53,6 +53,9 @@ COLUMN_NOTES = """\
 # bucket             price range of the item
 # id, name           item id and name
 # guide_price        GE guide price on the pick day (gp)
+# buy_price          today's price to buy at: instant-sell price (patient) or instant-buy price (instant)
+# expected_sell_price the price the model expects you to sell at when the hold is up:
+#                      buy_price grown by the predicted return, with the 2% tax added back
 # spread_%           gap between instant-buy and instant-sell price that day; you pay it on a quick round trip
 # traded_per_day     average amount of the item traded per day over the last 14 days
 # buy_limit          GE buy limit (per 4 hours)
@@ -158,9 +161,15 @@ def make_picks(df, day, h, simulated, redo=False):
     p["qty"] = np.floor(np.minimum(limit, MAX_SHARE_OF_VOLUME * p["trades_per_day"]))
     p["gp_to_invest"] = (p["qty"] * p["price"]).round(0)
     p["expected_gp_profit"] = (p["gp_to_invest"] * np.expm1(p["pred"])).round(0)
+    # the price you'd buy at today (patient: the instant-sell price your offer sits at;
+    # instant: the instant-buy price), and the price the model expects you to sell at
+    # when the hold is up: that, grown by the predicted return, with the 2% tax added back
+    buy = np.where(p["strategy"] == "patient", p["instasell_today"], p["instabuy_today"])
+    p["buy_price"] = pd.Series(buy, index=p.index).fillna(p["price"]).round(0)
+    p["expected_sell_price"] = (p["buy_price"] * np.exp(p["pred"]) / (1 - SELL_TAX)).round(0)
     p = p[["date", "hold_days", "strategy", "buy_on", "sell_on", "bucket", "id", "name", "price",
-           "spread_%", "trades_per_day", "buy_limit", "qty", "gp_to_invest", "predicted_%",
-           "expected_gp_profit"]].rename(columns={"price": "guide_price",
+           "buy_price", "expected_sell_price", "spread_%", "trades_per_day", "buy_limit", "qty",
+           "gp_to_invest", "predicted_%", "expected_gp_profit"]].rename(columns={"price": "guide_price",
                                                  "trades_per_day": "traded_per_day"})
     p["guide_price"] = p["guide_price"].round(0)
     p["traded_per_day"] = p["traded_per_day"].round(0)

@@ -274,6 +274,9 @@ def add_trade_columns(df, clean, horizons):
         "trade_mom_5d": logp - logp.shift(5),
         # same-day buy vs sell only, never below 0
         "spread": (lb - ls).clip(lower=0).ffill(limit=MAX_FILL),
+        # that day's average instant-buy and instant-sell prices (for the picks' prices)
+        "instabuy_today": np.exp(lb).ffill(limit=MAX_FILL),
+        "instasell_today": np.exp(ls).ffill(limit=MAX_FILL),
         "trades_per_day": per_day("trade_volume"),
         "buys_per_day": per_day("buy_volume"),
         "sells_per_day": per_day("sell_volume"),

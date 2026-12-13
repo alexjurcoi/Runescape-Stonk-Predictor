@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update
-from dash.dash_table.Format import Format, Group, Scheme, Sign
+from dash.dash_table.Format import Format, Group, Scheme, Sign, Symbol
 from plotly.subplots import make_subplots
 
 from . import data
@@ -76,8 +76,13 @@ TAB_SELECTED = {**TAB_STYLE, "color": GOLD, "borderBottom": f"2px solid {GOLD}"}
 HEADER_TIPS = {
     # picks
     "bucket": "Price range of the item, by its guide price.",
-    "name": "The item. Click it to see its price history at the bottom of the page.",
+    "name": "The item. Click its name to see its price history.",
     "guide_price": "The item's Grand Exchange guide price on the day the picks were made.",
+    "buy_price": ("Today's price to buy at: the instant-sell price for patient trades (put your "
+                  "buy offer there), the instant-buy price for instant trades."),
+    "expected_sell_price": ("The price the model expects the item to sell at when the hold is "
+                            "up: the buy price grown by the predicted return, with the 2% tax "
+                            "added back. An estimate, not a promise."),
     "spread_pct": ("Gap between what impatient buyers pay (instant-buy) and what impatient "
                    "sellers accept (instant-sell), as a % of the sell price. Instant trades pay "
                    "it; patient trades earn it."),
@@ -91,10 +96,11 @@ HEADER_TIPS = {
                       "spread, for instant trades). An estimate, not a promise."),
     "expected_gp_profit": ("GP to invest x Predicted %: the gold you'd make if the model is "
                            "right."),
-    "confidence": ("How much to trust this pick: how well the model ranked items in its "
-                   "price range (for this way of trading and hold) when tested on past days. "
-                   "0 = no better than random (bad), 1 = perfect. Hover a cell for what its "
-                   "level means."),
+    "confidence": ("How much to trust picks in this price range: how well the model ranked "
+                   "items in the range (for this way of trading and hold) when tested on past "
+                   "days. The same for every pick in a range. 0 = no better than random (bad), "
+                   "1 = perfect. Hover a cell for what its level means."),
+    "hold_days": "How long the picks are held: bought, then sold this many days later.",
     # track record / past picks
     "passed": ("Proven = made money in most weeks over 100+ picks. Opened = made money, but on "
                "too few picks or in too few weeks to count as proven yet."),
@@ -115,7 +121,7 @@ HEADER_TIPS = {
     "buys": "Instant-buys in the last 24 hours: people buying at once.",
     "sells": "Instant-sells in the last 24 hours: people selling at once.",
     "potential_profit": "Profit x qty, if both your offers fill.",
-    "last_trade_h_ago": "Hours since the item last traded. A long time = the prices may be stale.",
+    "last_trade_h_ago": "How long ago the item last traded. A long time = the prices may be stale.",
     # movers
     "price_then": "Price at the start of the period.",
     "price_now": "Price now.",
@@ -162,18 +168,20 @@ def dark_table(table_id, columns, pct_columns, left_columns, sortable=True, tips
              {"selector": "th", "rule": "position: sticky; top: 0; z-index: 2;"}],
         style_as_list_view=True,
         style_table={"overflowX": "auto", "overflowY": "auto", "maxHeight": "70vh", "width": "100%",
+                     "scrollbarGutter": "stable",
                      "borderRadius": "8px", "border": f"1px solid {LINE}"},
         style_header={"backgroundColor": HEAD, "color": TEXT, "fontWeight": 600,
                       "border": "none", "borderBottom": f"2px solid {GOLD}",
-                      "padding": "10px 12px", "whiteSpace": "nowrap", "fontFamily": FONT},
+                      "padding": "10px 9px", "whiteSpace": "nowrap", "fontFamily": FONT},
         style_cell={"backgroundColor": PANEL, "color": TEXT, "border": "none",
-                    "borderBottom": f"1px solid {LINE}", "padding": "7px 12px",
+                    "borderBottom": f"1px solid {LINE}", "padding": "7px 9px",
                     "fontFamily": FONT, "fontSize": "13px", "textAlign": "right",
                     "fontVariantNumeric": "tabular-nums",       # digits line up in columns
                     "whiteSpace": "nowrap"},
         style_cell_conditional=(
             [{"if": {"column_id": c}, "textAlign": "left"} for c in left_columns]
-            + [{"if": {"column_id": "name"}, "color": GOLD, "fontWeight": 500}]),
+            + [{"if": {"column_id": "name"}, "color": GOLD, "fontWeight": 500,
+                "whiteSpace": "normal", "minWidth": "140px", "maxWidth": "230px"}]),
         style_data_conditional=(
             [{"if": {"row_index": "odd"}, "backgroundColor": "#151d2a"}]
             + [{"if": {"filter_query": f"{{{c}}} > 0", "column_id": c}, "color": GREEN,
@@ -240,8 +248,9 @@ def picks_table():
         {"name": "Item", "id": "name"},
         {"name": "Confidence", "id": "confidence", "type": "numeric",
          "format": Format(precision=2, scheme=Scheme.fixed)},
-        {"name": "Guide price", "id": "guide_price", "type": "numeric", "format": GP},
-        {"name": "Spread %", "id": "spread_pct", "type": "numeric", "format": PCT},
+        {"name": "Buy at", "id": "buy_price", "type": "numeric", "format": GP},
+        {"name": "Expected price at sale", "id": "expected_sell_price", "type": "numeric",
+         "format": GP},
         {"name": "Traded/day", "id": "traded_per_day", "type": "numeric", "format": GP},
         {"name": "Buy limit", "id": "buy_limit", "type": "numeric", "format": GP},
         {"name": "Qty", "id": "qty", "type": "numeric", "format": GP},
@@ -255,6 +264,8 @@ def picks_table():
 def approved_table():
     """The ranges (and way of trading) the backtest approved for picks.py."""
     return dark_table("approved-table", columns=[
+        {"name": "Hold", "id": "hold_days", "type": "numeric",
+         "format": Format(precision=0, scheme=Scheme.fixed, symbol=Symbol.yes, symbol_suffix=" days")},
         {"name": "Range", "id": "bucket"},
         {"name": "Way", "id": "strategy"},
         {"name": "Proven?", "id": "passed"},
@@ -262,7 +273,7 @@ def approved_table():
         {"name": "Win %", "id": "win_pct", "type": "numeric", "format": Format(precision=0, scheme=Scheme.fixed)},
         {"name": "Picks", "id": "picks", "type": "numeric", "format": GP},
         {"name": "Confidence", "id": "rank_corr", "type": "numeric", "format": Format(precision=2, scheme=Scheme.fixed)},
-    ], pct_columns=["profit_pct"], left_columns=["bucket", "strategy", "passed"], sortable=False,
+    ], pct_columns=["profit_pct"], left_columns=["hold_days", "bucket", "strategy", "passed"],
        tips={"strategy": WAY_HEADER_TIP, "rank_corr": SKILL_HEADER_TIP,
              "profit_pct": "Average profit per pick when tested on past days, after all costs.",
              "win_pct": "Share of weeks, when tested on past days, in which the picks made money.",
@@ -273,12 +284,14 @@ def approved_table():
 def score_table():
     """How real past picks did, once their 10 days were up (saved by picks.py)."""
     return dark_table("score-table", columns=[
+        {"name": "Hold", "id": "hold_days", "type": "numeric",
+         "format": Format(precision=0, scheme=Scheme.fixed, symbol=Symbol.yes, symbol_suffix=" days")},
         {"name": "Range", "id": "range"},
         {"name": "Picks", "id": "picks", "type": "numeric", "format": GP},
         {"name": "Profit %", "id": "profit_pct", "type": "numeric", "format": PCT},
         {"name": "Win %", "id": "win_pct", "type": "numeric", "format": Format(precision=0, scheme=Scheme.fixed)},
         {"name": "Weeks", "id": "weeks", "type": "numeric"},
-    ], pct_columns=["profit_pct"], left_columns=["range"], sortable=False,
+    ], pct_columns=["profit_pct"], left_columns=["hold_days", "range"],
        tips={"picks": "Real picks made by the app whose hold is over.",
              "profit_pct": "Average profit per real pick, after all costs.",
              "win_pct": "Share of weeks in which the real picks made money overall."})
@@ -300,8 +313,9 @@ def flips_table():
         {"name": "Qty", "id": "qty", "type": "numeric", "format": GP},
         {"name": "To invest", "id": "gp_to_invest", "type": "numeric", "format": GP},
         {"name": "Potential profit", "id": "potential_profit", "type": "numeric", "format": GP},
-        {"name": "Last trade (h ago)", "id": "last_trade_h_ago", "type": "numeric",
-         "format": Format(precision=1, scheme=Scheme.fixed)},
+        {"name": "Last trade", "id": "last_trade_h_ago", "type": "numeric",
+         "format": Format(precision=1, scheme=Scheme.fixed, symbol=Symbol.yes,
+                          symbol_suffix=" h ago")},
     ], pct_columns=["profit", "roi_pct", "potential_profit"], left_columns=["name"], page_action="none",
        tips={"buy_limit": "The most you can buy in 4 hours (the Grand Exchange's limit).",
              "qty": ("Suggested amount: one buy limit, but no more than 10% of the day's trades "
@@ -349,16 +363,21 @@ def confidence_tip(r):
     lo, hi = r.get("skill_lo"), r.get("skill_hi")
     sure = (f"Likely somewhere between {lo:.2f} and {hi:.2f}." if number(lo) and number(hi)
             and hi - lo >= 0.005 else "Not enough weeks yet to say how much it varies.")
-    record = ""
-    if number(r.get("track_profit")):
-        record = (f"\n\n**Track record** ({r['bucket']}, {r['strategy']}): "
-                  f"{r['track_profit']:+.1f}% profit per pick after all costs, in profit "
-                  f"{r['track_win']:.0f}% of weeks, over {r['track_picks']:,.0f} picks"
-                  + ("" if r.get("passed") in (None, "yes") else
-                     ". Not proven yet (too few picks or winning weeks)") + ".")
-    return (f"**Confidence {x:.2f}: {name}** ({level})\n\n{meaning} {sure}{record}\n\n"
-            "It's the confidence for items in this price range, from past tests: the model "
-            "doesn't rate single items.")
+    return f"**Confidence {x:.2f}: {name}** ({level})\n\n{meaning} {sure}"
+
+
+def name_tip(r):
+    """Hover text for a pick's item name: its buy-sell spread today."""
+    spread = r.get("spread_pct")
+    if not number(spread):
+        return None
+    way = r.get("strategy")
+    effect = ("Patient trades earn this gap: you buy at the low price and sell at the high one."
+              if way == "patient" else
+              "Instant trades pay this gap: you buy at the high price and sell at the low one.")
+    return (f"**{r.get('name', 'Item')}**\n\nSpread today: **{spread:.1f}%** (the gap between "
+            f"what impatient buyers pay and what impatient sellers accept). {effect}\n\n"
+            "Click the name to see its price history.")
 
 
 def way_tooltips(rows):
@@ -372,6 +391,8 @@ def way_tooltips(rows):
             tip["rank_corr"] = {"value": band_tip(r["rank_corr"]), "type": "markdown"}
         if number(r.get("confidence")):
             tip["confidence"] = {"value": confidence_tip(r), "type": "markdown"}
+        if "spread_pct" in r and name_tip(r):
+            tip["name"] = {"value": name_tip(r), "type": "markdown"}
         tips.append(tip)
     return tips
 
@@ -538,11 +559,6 @@ app.layout = html.Div(className="page", style={"maxWidth": "none", "width": "100
             html.Div(id="picks-status", className="status"),
             dcc.Loading(html.Div(className="card", children=[html.H2(id="picks-title"),
                                                              picks_table()])),
-            html.Div(className="tables", children=[
-                html.Div([html.H2(id="approved-title"), approved_table()], className="card"),
-                html.Div([html.H2("How past picks did (real, after all costs)"), score_table()],
-                         className="card"),
-            ]),
         ]),
 
         dcc.Tab(label="Flips", value="flips", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
@@ -561,14 +577,30 @@ app.layout = html.Div(className="page", style={"maxWidth": "none", "width": "100
             html.Div(id="flips-status", className="status"),
             dcc.Loading(html.Div(className="card", children=[html.H2(id="flips-title"), flips_table()])),
         ]),
+
+        dcc.Tab(label="Track record", value="track", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(className="status", children=(
+                "How the picks have done: in past tests (which price ranges picks come from), and "
+                "for real once a pick's hold is over. Hover any column name for what it means.")),
+            html.Div(className="card", children=[
+                html.H2("Track record by price range (tested on past days)"), approved_table()]),
+            html.Div(className="card", children=[
+                html.H2("How real picks did (after all costs)"), score_table()]),
+        ]),
+
+        dcc.Tab(label="Price history", value="history", style=TAB_STYLE, selected_style=TAB_SELECTED, children=[
+            html.Div(className="controls", children=[
+                control("Item", dcc.Dropdown(
+                    id="item", options=[{"label": n, "value": i} for i, n in names.items()],
+                    placeholder="Search any item, or click an item's name in another tab",
+                    className="item-search", style={"minWidth": "420px"})),
+                control("Period", dcc.RadioItems(id="chart-period", options=list(HORIZONS),
+                                                 value="30d", inline=True, className="horizon")),
+            ]),
+            html.Div(className="card", children=[dcc.Graph(id="chart", config={"displaylogo": False})]),
+        ]),
     ]),
 
-    html.Div(className="card", children=[
-        html.H2("Price history"),
-        dcc.Dropdown(id="item", options=[{"label": n, "value": i} for i, n in names.items()],
-                     placeholder="Search any item, or click an item above", className="item-search"),
-        dcc.Graph(id="chart", config={"displaylogo": False}),
-    ]),
 
     dcc.Interval(id="refresh", interval=10 * 60 * 1000),   # re-check for new data every 10 min
     # while picks are being made in the background, check every 5 s for them to appear
@@ -645,12 +677,8 @@ def update_movers(horizon, min_price, min_volume, top_n, _):
 @app.callback(
     Output("picks-table", "data"),
     Output("picks-title", "children"),
-    Output("approved-table", "data"),
-    Output("score-table", "data"),
     Output("picks-status", "children"),
     Output("picks-table", "tooltip_data"),
-    Output("approved-table", "tooltip_data"),
-    Output("approved-title", "children"),
     Output("picks-poll", "disabled"),
     Input("picks-refresh", "n_clicks"),
     Input("picks-hold", "value"),
@@ -687,7 +715,7 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
     if path is None:
         picks, title = [], "No picks yet: press Refresh picks (or wait for the daily task)"
     else:
-        all_picks = with_confidence(read_notes_csv(path), ok)
+        all_picks = with_prices(with_confidence(read_notes_csv(path), ok))
         df = in_price_range(all_picks, "guide_price", low, high)
         df = in_price_range(df, "expected_gp_profit", min_profit, None)
         df = in_price_range(df, "gp_to_invest", None, max_invest)
@@ -705,19 +733,48 @@ def update_picks(_clicks, hold, low, high, min_profit, max_invest, _, _poll):
             title = (f"Picks for {r['date']}: buy on {r['buy_on']}, sell on {r['sell_on']} "
                      f"· {shown} picks · invest {df['gp_to_invest'].sum():,.0f} gp, "
                      f"expected profit {df['expected_gp_profit'].sum():,.0f} gp")
-    approved = records(ok)
+    return picks, title, status, way_tooltips(picks), not BACKGROUND["running"]
+
+
+RANGE_ORDER = {b: k for k, b in enumerate(["<10k", "10k-100k", "100k-500k", "500k-1M", "1M-2M",
+                                           "2M-5M", "5M-15M", "15M-50M", "50M-500M", "500M+"])}
+
+
+@app.callback(
+    Output("approved-table", "data"),
+    Output("approved-table", "tooltip_data"),
+    Output("score-table", "data"),
+    Input("tabs", "value"),
+    Input("refresh", "n_intervals"),
+)
+def update_track_record(tab, _):
+    """Both track-record tables, every hold length (shortest hold, then cheapest range, first)."""
+    if tab != "track":
+        return no_update, no_update, no_update
+    ok = pd.DataFrame()
+    if APPROVED_FILE.exists():
+        ok = pd.read_csv(APPROVED_FILE).rename(columns=lambda c: c.replace("_%", "_pct"))
+        if "hold_days" not in ok:                   # from an older backtest.py: 10-day only
+            ok["hold_days"] = 10
+        ok = (ok.assign(_o=ok["bucket"].map(RANGE_ORDER))
+                .sort_values(["hold_days", "_o", "strategy"]).drop(columns="_o"))
     sc = pd.DataFrame()
     if SCORE_FILE.exists():
         sc = pd.read_csv(SCORE_FILE).rename(columns=lambda c: c.replace(" %", "_pct"))
-        if "hold_days" in sc:
-            sc = sc[sc["hold_days"] == hold]
-    score = records(sc)
-    if not score:
-        status = " · ".join(x for x in [status, f"no {hold}-day picks scored yet (each needs "
-                                                  f"its {hold} days)"] if x)
-    return (picks, title, approved, score, status, way_tooltips(picks),
-            way_tooltips(approved), f"Track record by price range ({hold}-day hold, tested on past days)",
-            not BACKGROUND["running"])
+    approved = records(ok)
+    return approved, way_tooltips(approved), records(sc)
+
+
+def with_prices(picks):
+    """Picks files from before buy/expected prices were saved: estimate them from the guide price."""
+    if picks.empty or "predicted_pct" not in picks:
+        return picks
+    if "buy_price" not in picks:
+        picks = picks.assign(buy_price=picks["guide_price"])
+    if "expected_sell_price" not in picks:
+        picks = picks.assign(expected_sell_price=(picks["buy_price"]
+                                                  * (1 + picks["predicted_pct"] / 100) / 0.98).round(0))
+    return picks
 
 
 def with_confidence(picks, ok):
@@ -768,6 +825,7 @@ def update_flips(_clicks, low, high, min_profit, max_invest, _):
 
 @app.callback(
     Output("item", "value"),
+    Output("tabs", "value"),
     Input("gainers", "active_cell"),
     Input("losers", "active_cell"),
     Input("summary", "active_cell"),
@@ -776,25 +834,28 @@ def update_flips(_clicks, low, high, min_profit, max_invest, _):
     State("summary", "data"),
 )
 def pick_item(gainer_cell, loser_cell, summary_cell, picks_cell, flips_cell, summary_rows):
-    """Clicking an item in any table selects it for the chart."""
+    """Clicking an item's name in any table opens its price history."""
     if ctx.triggered_id == "summary" and summary_cell:
+        if summary_cell["column_id"] not in ("gainer", "loser"):
+            return no_update, no_update
         row = summary_rows[summary_cell["row"]]
-        side = "loser" if summary_cell["column_id"].startswith("loser") else "gainer"
-        return row.get(f"{side}_id", no_update)
+        item = row.get(f"{summary_cell['column_id']}_id")
+        return (item, "history") if item is not None else (no_update, no_update)
     cell = {"gainers": gainer_cell, "losers": loser_cell,
             "picks-table": picks_cell, "flips-table": flips_cell}.get(ctx.triggered_id)
-    if not cell or cell.get("row_id") is None:
-        return no_update
+    if not cell or cell.get("row_id") is None or cell.get("column_id") != "name":
+        return no_update, no_update                 # only the item's name opens the chart
     try:
-        return ID_TYPE(cell["row_id"])         # picks/flips ids come from CSVs as numbers
+        item = ID_TYPE(cell["row_id"])              # picks/flips ids come from CSVs as numbers
     except (TypeError, ValueError):
-        return cell["row_id"]
+        item = cell["row_id"]
+    return item, "history"
 
 
 @app.callback(
     Output("chart", "figure"),
     Input("item", "value"),
-    Input("horizon", "value"),
+    Input("chart-period", "value"),
 )
 def update_chart(item_id, horizon):
     if not item_id:
